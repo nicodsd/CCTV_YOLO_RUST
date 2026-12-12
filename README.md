@@ -42,10 +42,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File run_matrix.ps1 -Video C:/rut
 ../CCTV_YOLO/.venv/Scripts/python.exe bench_python.py C:/ruta/video.mp4
 ```
 
+## Descargar (Windows)
+
+Las versiones publicadas están en:
+https://github.com/nicodsd/CCTV_YOLO_RUST/releases
+
+Hay dos zips: `CCTVVision-x.y.z-win64.zip` (completo, no necesita nada instalado) y
+`CCTVVision-x.y.z-win64-sin-ffmpeg.zip` (más liviano, pide ffmpeg en la máquina).
+
 ## Empaquetar y distribuir (Windows)
 
 ```bash
 ./package.sh     # compila y deja todo en dist/
+./release.sh     # compila, empaqueta, crea tag y sube el release a GitHub
 ```
 
 Deja `dist/CCTVVision/` y dos zips: `CCTVVision-0.1.0-win64.zip` (completo, no necesita nada

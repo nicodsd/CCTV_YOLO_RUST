@@ -18,5 +18,8 @@ export RUSTFLAGS="-C target-feature=+crt-static"
 ./build.sh cargo build --release --features window --bin viewer --bin panel
 
 PS="$(cygpath -w "$PWD/package.ps1")"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PS"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PS" -SinFfmpeg
+VERSION=$(grep '^version' Cargo.toml | head -1 | sed -E 's/version = "([^"]+)"/\1/')
+
+echo "[package] version $VERSION"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PS" -Version "$VERSION"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PS" -Version "$VERSION" -SinFfmpeg
