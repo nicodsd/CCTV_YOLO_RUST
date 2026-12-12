@@ -1,0 +1,93 @@
+CCTV Vision - visor y panel de camaras (Windows 64 bits)
+=========================================================
+
+QUE ES
+Muestra video con las personas marcadas con un recuadro verde.
+Hace la deteccion en tu compu, sin internet y sin instalar nada.
+Trae dos programas:
+
+- CCTVVision.exe        visor simple: abre un video o una camara.
+- CCTVVision-Panel.exe  panel de monitoreo: varias camaras, ajustes y datos.
+
+COMO EMPEZAR CON EL VISOR
+1. Descomprimi el archivo .zip en una carpeta (por ejemplo C:\CCTVVision).
+2. Doble clic en CCTVVision.exe.
+3. Aparece una ventana para elegir el video. Elegilo y listo.
+
+COMO USAR EL PANEL
+1. Doble clic en CCTVVision-Panel.exe.
+2. Elegi la fuente de video de una de estas formas:
+   - Camara por red: pega la direccion RTSP y toca Abrir.
+     Ejemplo: rtsp://usuario:clave@192.168.0.10:554/stream1
+   - Archivo: toca Archivo... y elegi un video.
+   - Camara ONVIF: escribe usuario y clave, toca "Buscar camaras ONVIF",
+     espera 3 segundos y toca "Usar" en la camara que aparezca.
+     El panel le pide la direccion RTSP a la camara y la escribe arriba.
+     Despues toca Abrir.
+3. Ajustes: calidad (320 o 480), deteccion, sensibilidad y vision nocturna.
+   Toca "Guardar cambios" para aplicarlos.
+4. Capturar guarda una foto en la carpeta capturas, al lado del programa.
+   Desconectar corta el video y deja el panel sin imagen ni datos.
+   La camara sigue en la lista: toca Abrir para volver a conectarla.
+5. Abajo del video esta "Rendimiento de la camara": velocidad, tiempo por
+   cuadro, tamano y formato de la imagen, cuadros leidos, datos decodificados y
+   reconexiones. Se actualiza solo. Las barras muestran la velocidad del ultimo
+   medio minuto.
+6. Si la camara se corta, el panel reconecta solo, sin limite de intentos y
+   con esperas de 2, 4, 8, 15 y 30 segundos. Si pasan 10 segundos sin cuadros,
+   corta ffmpeg y vuelve a abrir la camara.
+   Lo que pasa queda escrito con hora en cctv.log, al lado del programa.
+
+OTRAS FORMAS DE ABRIR UN VIDEO
+- Arrastra el video sobre CCTVVision.exe o sobre CCTVVision-Panel.exe.
+- Desde una terminal:
+    CCTVVision.exe "C:\videos\camara.mp4"
+    CCTVVision-Panel.exe "C:\videos\camara.mp4"
+- Con el modelo de 480 (mas detalle, mas uso de procesador):
+    CCTVVision.exe --imgsz 480 "C:\videos\camara.mp4"
+
+QUE HACE FALTA
+- Windows 10 u 11, 64 bits. 4 GB de memoria. Nada mas.
+- No hace falta instalar Python, ni OpenVINO, ni ffmpeg.
+- Para camaras por red, la camara y la compu tienen que estar en la misma red.
+- Para ONVIF, la camara tiene que tener ONVIF prendido y un usuario con permiso.
+
+IMPORTANTE
+- Abri solo CCTVVision.exe o CCTVVision-Panel.exe. Los archivos ffmpeg.exe y
+  ffprobe.exe de la carpeta ffmpeg son ayudantes: si los abris solos no hacen nada.
+
+PROBLEMAS
+- Si la ventana dice que no encuentra el modelo o openvino: no muevas el programa
+  solo. Deja el .exe junto a las carpetas models y openvino.
+- Si dice que no encuentra ffmpeg: usa el paquete completo, o instala ffmpeg
+  (winget install Gyan.FFmpeg) y volve a abrir.
+- Si dice que a la carpeta ffmpeg le falta una DLL (por ejemplo avcodec-63.dll):
+  la descompresion quedo incompleta. Borra la carpeta y descomprimi el zip otra
+  vez en una carpeta nueva. El panel avisa cual falta.
+- Si una persona lejana queda marcada solo por la mitad: elegi la calidad
+  "Alta 480". El modelo de 320 pierde detalle en objetos chicos.
+- Si la camara no aparece en la busqueda ONVIF: revisa que este en la misma red,
+  que ONVIF este prendido y que el router no bloquee el trafico de la red local.
+- Si dice "usuario o clave incorrectos": revisa el usuario y la clave de la camara.
+- Si el panel no muestra video o se corta: mira cctv.log, al lado del
+  programa. Ahi dice la hora de cada corte y el motivo.
+- Si no aparece ninguna ventana: mira el archivo %TEMP%\cctv_vision.log
+  (abri el Explorador y escribi %TEMP% en la barra de arriba).
+- Algunos antivirus frenan programas nuevos. Si pasa, agrega una excepcion
+  para la carpeta del programa.
+
+QUE HAY ADENTRO
+CCTVVision.exe        visor simple
+CCTVVision-Panel.exe  panel de monitoreo
+openvino\             librerias para correr el modelo (CPU)
+models\               el modelo de deteccion (320 y 480)
+ffmpeg\               lector de video (solo en el paquete completo)
+videos\               un video de ejemplo
+
+PARA QUE NO SE CORTE EN LA NETBOOK
+1. Panel de control > Energia: poner "Nunca" en suspender y en apagar pantalla.
+2. Configuracion > Red > WiFi: desactivar el ahorro de energia del adaptador.
+3. Dejar la ventana del panel a la vista, no minimizada detras de otras.
+
+NOTA: es una version de prueba (Fase 0). El panel todavia no graba video ni
+guarda la lista de camaras al cerrar.

@@ -1,0 +1,38 @@
+# Compilar, empaquetar y distribuir (Windows)
+
+## Que hace cada archivo
+- `package.sh`: compila el visor y arma los dos paquetes. Es el comando que se usa.
+- `package.ps1`: solo junta la carpeta y el zip (lo llama `package.sh`).
+- `LEEME.txt`: instrucciones para quien recibe el paquete. Se copia adentro.
+- `vendor/`: cosas que se meten en el paquete (no se versionan).
+
+## Compilar y empaquetar
+```
+./package.sh
+```
+Deja en `dist/`:
+- `CCTVVision/` la carpeta lista para usar.
+- `CCTVVision-0.1.0-win64.zip` paquete completo, no necesita nada instalado.
+- `CCTVVision-0.1.0-win64-sin-ffmpeg.zip` pesa menos, pero pide ffmpeg en la maquina.
+
+El programa se compila con la libreria de C de Windows incluida (estatica), asi no
+pide instalar Visual C++ en la otra compu.
+
+## Que necesita `vendor/`
+- `vendor/ffmpeg/`: `ffmpeg.exe`, `ffprobe.exe` y las DLL `avcodec`, `avformat`, `avutil`,
+  `avfilter`, `avdevice`, `swscale`, `swresample`. Se bajan de
+  https://github.com/BtbN/FFmpeg-Builds/releases (build `win64-lgpl-shared`).
+  Se usa la version compartida porque pesa menos que la estatica.
+- `vendor/videos/people-detection.mp4`: video de ejemplo.
+
+## OpenVINO
+Las DLL se copian del entorno de la app Python:
+`../CCTV_YOLO/.venv/Lib/site-packages/openvino/libs`.
+Se copian solo las de CPU (64 MB en vez de 239 MB).
+
+## Como se usa en la otra compu
+1. Descomprimir el zip.
+2. Doble clic en `CCTVVision.exe`.
+3. Elegir el video en la ventana. Tambien se puede arrastrar el video sobre el `.exe`,
+   o pasar la ruta por parametro: `CCTVVision.exe "C:\videos\camara.mp4"`.
+4. Opcional: `--imgsz 480` para el modelo de mas detalle.

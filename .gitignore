@@ -1,0 +1,26 @@
+# Compilados
+/target
+/dist
+
+# Dependencias externas (se bajan aparte, ver LEEME-DEV.txt)
+/vendor
+/openvino
+
+# Modelos fuente (pesados); se usan los int8 de models/
+*.pt
+*.onnx
+
+# Salidas de benchmark y referencia
+/result_*.json
+/resultados*.csv
+/ref_input.f32
+/ref_sum.txt
+/ref_output_*.npy
+/ref_input.npy
+
+# Paquete para netbook (binarios y datos generados)
+/netbook_pack
+
+# Logs y capturas locales
+/cctv.log
+/capturas
