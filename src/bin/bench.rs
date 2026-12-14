@@ -13,7 +13,7 @@
 
 use std::time::Instant;
 
-use cctv_spike::{decode, ov, resize_nchw, Decoder, Det};
+use cctv_spike::{model, ov, resize_nchw, Decoder, Det};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -26,18 +26,34 @@ fn main() {
     let has = |name: &str| args.iter().any(|a| a == name);
 
     let base = std::env::current_dir().unwrap();
-    let dll_dir = get("--dll-dir", base.join("../CCTV_YOLO/.venv/Lib/site-packages/openvino/libs").to_str().unwrap());
-    let xml = get("--model", base.join("../CCTV_YOLO/yolo11n_int8_openvino_model/yolo11n.xml").to_str().unwrap());
-    let bin = xml.replace(".xml", ".bin");
+    let default_dll = [
+        base.join("openvino"),
+        base.join(".venv/Lib/site-packages/openvino/libs"),
+        base.join("../CCTV_YOLO/.venv/Lib/site-packages/openvino/libs"),
+    ]
+    .into_iter()
+    .find(|p| p.join("openvino_c.dll").exists())
+    .unwrap_or_else(|| base.join("openvino"));
+    let dll_dir = get("--dll-dir", default_dll.to_str().unwrap());
+    let custom_model = get("--model", "");
+    let mut imgsz: usize = get("--imgsz", "320").parse().unwrap_or(320);
+    let model_info = model::pick(
+        &[base.clone(), base.join("../CCTV_YOLO")],
+        if custom_model.is_empty() { None } else { Some(custom_model.as_str()) },
+        imgsz,
+    )
+    .expect("no se encontro el modelo OpenVINO");
+    imgsz = model_info.imgsz;
+    let xml = model_info.xml.to_string_lossy().to_string();
+    let bin = model_info.bin.to_string_lossy().to_string();
     let device = get("--device", "CPU");
-    let imgsz: usize = get("--imgsz", "320").parse().unwrap_or(320);
     let infer_every: usize = get("--infer-every", "1").parse().unwrap_or(1).max(1);
     let pace: f64 = get("--pace", "0").parse().unwrap_or(0.0);
 
     let t0 = Instant::now();
     let ovi = ov::OpenVino::load(&dll_dir, &xml, &bin, &device);
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    println!("modelo cargado y compilado en {load_ms:.0} ms (dispositivo {device}, imgsz {imgsz})");
+    println!("modelo {} cargado en {load_ms:.0} ms (dispositivo {device}, imgsz {imgsz})", model_info.label);
 
     unsafe {
         if has("--selftest") {
@@ -119,15 +135,16 @@ fn run_video(
         let t = Instant::now();
         if frames % infer_every == 0 {
             resize_nchw(&frame, sw, sh, input, imgsz, imgsz);
-            let (dims, out) = unsafe { ovi.infer() };
-            let rows = dims.get(1).copied().unwrap_or(84) as usize;
-            let cols = dims.get(2).copied().unwrap_or(2100) as usize;
-            last_dets = decode(
-                unsafe { std::slice::from_raw_parts(out, rows * cols) },
-                rows,
-                cols,
-                cctv_spike::Map::squeeze(sw, sh, imgsz),
-            );
+            let (dims, out) = ovi.infer();
+            last_dets = match model::OutputKind::from_dims(&dims) {
+                Some(kind) => model::decode_output(
+                    unsafe { std::slice::from_raw_parts(out, kind.len()) },
+                    kind,
+                    cctv_spike::Map::squeeze(sw, sh, imgsz),
+                    cctv_spike::CONF,
+                ),
+                None => Vec::new(),
+            };
             infer_ms.push(t.elapsed().as_secs_f64() * 1000.0);
             inferences += 1;
         }

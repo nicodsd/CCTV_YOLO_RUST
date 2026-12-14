@@ -24,3 +24,6 @@
 # Logs y capturas locales
 /cctv.log
 /capturas
+/.venv
+/tmp
+/ov_cache

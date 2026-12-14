@@ -1,9 +1,11 @@
 //! Núcleo compartido del spike: OpenVINO, decodificación por ffmpeg, preprocesado y NMS.
 
+pub mod model;
 pub mod net;
 pub mod onvif;
 pub mod ov;
 pub mod report;
+pub mod storage;
 pub mod track;
 
 use std::io::Read;
@@ -25,6 +27,7 @@ fn cmd(prog: &str) -> Command {
     let mut c = Command::new(prog);
     #[cfg(windows)]
     c.creation_flags(CREATE_NO_WINDOW);
+    storage::child_env(&mut c);
     c
 }
 
@@ -321,7 +324,7 @@ impl Decoder {
         } else {
             c.arg("-i").arg(video);
         }
-        c.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
+        c.args(["-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
         let mut child = c
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -559,7 +562,7 @@ pub fn decode_with(out: &[f32], rows: usize, cols: usize, map: Map, conf: f32) -
         }
         dets.push(Det { x1: cx - w / 2.0, y1: cy - h / 2.0, x2: cx + w / 2.0, y2: cy + h / 2.0, score: best, class: best_c });
     }
-    dets.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
+    dets.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     let mut keep: Vec<Det> = Vec::new();
     'outer: for d in dets {
         for k in &keep {

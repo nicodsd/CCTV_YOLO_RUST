@@ -18,7 +18,12 @@ $dest = Join-Path $dist $carpeta
 if (-not (Test-Path $exe)) { throw "Falta $exe. Compilalo primero con: ./package.sh" }
 
 if ($OpenvinoLibs -eq "") {
-    $OpenvinoLibs = Join-Path $root "..\CCTV_YOLO\.venv\Lib\site-packages\openvino\libs"
+    $localOv = Join-Path $root ".venv\Lib\site-packages\openvino\libs"
+    if (Test-Path (Join-Path $localOv "openvino_c.dll")) {
+        $OpenvinoLibs = $localOv
+    } else {
+        $OpenvinoLibs = Join-Path $root "..\CCTV_YOLO\.venv\Lib\site-packages\openvino\libs"
+    }
 }
 if (-not (Test-Path (Join-Path $OpenvinoLibs "openvino_c.dll"))) { throw "No encuentro openvino_c.dll en $OpenvinoLibs" }
 
@@ -39,9 +44,11 @@ $dlls = @(
 )
 foreach ($d in $dlls) { Copy-Item (Join-Path $OpenvinoLibs $d) (Join-Path $dest "openvino") }
 
-# Modelos
-Copy-Item (Join-Path $root "models\yolo11n_320_int8_openvino_model") (Join-Path $dest "models") -Recurse
-Copy-Item (Join-Path $root "models\yolo11n_480_int8_openvino_model") (Join-Path $dest "models") -Recurse
+# Modelos (YOLO26n por defecto; fallback a YOLO11n si falta)
+$m320 = if (Test-Path (Join-Path $root "models\yolo26n_320_int8_openvino_model")) { "yolo26n_320_int8_openvino_model" } else { "yolo11n_320_int8_openvino_model" }
+$m480 = if (Test-Path (Join-Path $root "models\yolo26n_480_int8_openvino_model")) { "yolo26n_480_int8_openvino_model" } else { "yolo11n_480_int8_openvino_model" }
+Copy-Item (Join-Path $root "models\$m320") (Join-Path $dest "models") -Recurse
+Copy-Item (Join-Path $root "models\$m480") (Join-Path $dest "models") -Recurse
 Remove-Item (Join-Path $dest "models\*\*.pt") -ErrorAction SilentlyContinue
 
 # ffmpeg (opcional: sin esto usa el ffmpeg del sistema)

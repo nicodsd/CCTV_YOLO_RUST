@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use cctv_spike::{decode, draw_box, ov, resize_nchw, Decoder};
+use cctv_spike::{draw_box, model, ov, resize_nchw, storage, Decoder};
 use gpui::{
     div, img, prelude::*, px, rgb, size, App, AppContext, Bounds, Context, ObjectFit, QuitMode, RenderImage,
     Window, WindowBounds, WindowOptions,
@@ -55,7 +55,7 @@ impl Viewer {
                         Err(TryRecvError::Disconnected) => {
                             if viewer.error.is_none() {
                                 viewer.error = Some(
-                                    "Se corto el video. Revisa el archivo, o mira el log en %TEMP%\\cctv_vision.log".into(),
+                                    "Se corto el video. Revisa el archivo, o mira cctv_vision.log en la carpeta de la app.".into(),
                                 );
                                 changed = true;
                             }
@@ -109,18 +109,17 @@ impl Render for Viewer {
     }
 }
 
-fn exe_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-/// Busca el primero de los archivos que exista, al lado del .exe o en la carpeta actual.
+/// Busca el primero de los archivos que exista, al lado del .exe, en la carpeta de datos o en la carpeta actual.
 fn buscar(rels: &[&str]) -> Option<PathBuf> {
-    let mut bases: Vec<PathBuf> = vec![exe_dir()];
+    let mut bases: Vec<PathBuf> = vec![storage::exe_dir()];
+    let data = storage::data_dir().to_path_buf();
+    if !bases.contains(&data) {
+        bases.push(data);
+    }
     if let Ok(cwd) = std::env::current_dir() {
-        bases.push(cwd);
+        if !bases.contains(&cwd) {
+            bases.push(cwd);
+        }
     }
     for base in bases {
         for rel in rels {
@@ -134,24 +133,19 @@ fn buscar(rels: &[&str]) -> Option<PathBuf> {
 }
 
 fn log_step(msg: &str) {
-    let log = std::env::temp_dir().join("cctv_vision.log");
+    let log = storage::log_path("cctv_vision.log");
     let stamp = format!("{msg}\n");
-    use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
-        let _ = f.write_all(stamp.as_bytes());
-    }
+    storage::append_log(&log, &stamp, storage::LOG_MAX_BYTES);
 }
 
 fn main() {
-    // Los errores van a un archivo: la ventana no tiene consola.
-    let log = std::env::temp_dir().join("cctv_vision.log");
+    // Los errores van a un archivo junto al programa (o en %LOCALAPPDATA%\VigiaCCTV).
+    let _ = storage::purge_tmp();
+    let log = storage::log_path("cctv_vision.log");
     log_step("inicio");
     let log2 = log.clone();
     std::panic::set_hook(Box::new(move |info| {
-        use std::io::Write as _;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log2) {
-            let _ = writeln!(f, "ERROR: {info}");
-        }
+        storage::append_log(&log2, &format!("ERROR: {info}\n"), storage::LOG_MAX_BYTES);
     }));
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -203,28 +197,25 @@ fn spawn_worker(video: String, imgsz: usize, tx: mpsc::SyncSender<Msg>) {
             let _ = tx.send(Msg::Error(e));
         };
 
-        let model_xml = if imgsz >= 480 {
-            buscar(&[
-                "models/yolo11n_480_int8_openvino_model/yolo11n_480.xml",
-                "../CCTV_SPIKE_RUST/models/yolo11n_480_int8_openvino_model/yolo11n_480.xml",
-                "../CCTV_YOLO/yolo11n_480_int8_openvino_model/yolo11n_480.xml",
-            ])
-        } else {
-            None
+        let mut bases: Vec<PathBuf> = vec![storage::exe_dir()];
+        let data = storage::data_dir().to_path_buf();
+        if !bases.contains(&data) {
+            bases.push(data);
         }
-        .or_else(|| {
-            buscar(&[
-                "models/yolo11n_320_int8_openvino_model/yolo11n.xml",
-                "models/yolo11n_int8_openvino_model/yolo11n.xml",
-                "../CCTV_YOLO/yolo11n_int8_openvino_model/yolo11n.xml",
-            ])
-        });
-        let Some(model_xml) = model_xml else {
+        if let Ok(cwd) = std::env::current_dir() {
+            if !bases.contains(&cwd) {
+                bases.push(cwd);
+            }
+        }
+        bases.push(PathBuf::from("../CCTV_YOLO"));
+        let Some(model_info) = model::pick(&bases, None, imgsz) else {
             return err(&tx, "No encuentro el modelo. Revisa que la carpeta models este junto al programa.".into());
         };
+        let imgsz = model_info.imgsz;
 
         let dll_dir = buscar(&[
             "openvino",
+            ".venv/Lib/site-packages/openvino/libs",
             "../CCTV_YOLO/.venv/Lib/site-packages/openvino/libs",
         ]);
         let Some(dll_dir) = dll_dir else {
@@ -238,8 +229,8 @@ fn spawn_worker(video: String, imgsz: usize, tx: mpsc::SyncSender<Msg>) {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "ffprobe".into());
 
-        let xml = model_xml.to_string_lossy().to_string();
-        let bin = xml.replace(".xml", ".bin");
+        let xml = model_info.xml.to_string_lossy().to_string();
+        let bin = model_info.bin.to_string_lossy().to_string();
         let ovi = ov::OpenVino::load(dll_dir.to_string_lossy().as_ref(), &xml, &bin, "CPU");
         let input = unsafe { std::slice::from_raw_parts_mut(ovi.input_ptr(), 3 * imgsz * imgsz) };
         let mut frames = 0usize;
@@ -266,15 +257,16 @@ fn spawn_worker(video: String, imgsz: usize, tx: mpsc::SyncSender<Msg>) {
         while let Ok(rgb) = decoder.rx.recv() {
             let t = Instant::now();
             resize_nchw(&rgb, w, h, input, imgsz, imgsz);
-            let (dims, out) = unsafe { ovi.infer() };
-            let rows = dims.get(1).copied().unwrap_or(84) as usize;
-            let cols = dims.get(2).copied().unwrap_or(2100) as usize;
-            let dets = decode(
-                unsafe { std::slice::from_raw_parts(out, rows * cols) },
-                rows,
-                cols,
-                cctv_spike::Map::squeeze(w, h, imgsz),
-            );
+            let (dims, out) = ovi.infer();
+            let dets = match model::OutputKind::from_dims(&dims) {
+                Some(kind) => model::decode_output(
+                    unsafe { std::slice::from_raw_parts(out, kind.len()) },
+                    kind,
+                    cctv_spike::Map::squeeze(w, h, imgsz),
+                    cctv_spike::CONF,
+                ),
+                None => Vec::new(),
+            };
             infer_acc += t.elapsed().as_secs_f64() * 1000.0;
 
             let mut rgba = vec![0u8; w * h * 4];
