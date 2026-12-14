@@ -1,6 +1,6 @@
 [package]
 name = "cctv_spike"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [lib]
@@ -28,6 +28,8 @@ window = ["dep:gpui", "dep:gpui_platform", "dep:image"]
 [dependencies]
 libloading = "0.8"
 sysinfo = "0.33"
+# HTTP con TLS para mandar el conteo y la vista previa al dashboard web.
+ureq = "=3.4.1"
 gpui = { version = "0.3", optional = true }
 gpui_platform = { version = "0.3", optional = true, features = ["font-kit", "wayland", "x11"] }
 image = { version = "0.25", optional = true }

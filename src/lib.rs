@@ -1,7 +1,10 @@
 //! Núcleo compartido del spike: OpenVINO, decodificación por ffmpeg, preprocesado y NMS.
 
+pub mod net;
 pub mod onvif;
 pub mod ov;
+pub mod report;
+pub mod track;
 
 use std::io::Read;
 use std::path::Path;
@@ -24,6 +27,21 @@ fn cmd(prog: &str) -> Command {
     c.creation_flags(CREATE_NO_WINDOW);
     c
 }
+
+/// Nombres de las 80 clases que detecta el modelo (orden COCO / YOLO).
+pub const CLASES: [&str; 80] = [
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
+    "traffic light", "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat",
+    "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "backpack",
+    "umbrella", "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball",
+    "kite", "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket",
+    "bottle", "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple",
+    "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair",
+    "couch", "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse",
+    "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink",
+    "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier",
+    "toothbrush",
+];
 
 pub const IN_W: usize = 320;
 pub const IN_H: usize = 320;
@@ -53,6 +71,46 @@ fn es_rtsp(video: &str) -> bool {
     video.starts_with("rtsp://") || video.starts_with("rtsps://")
 }
 
+/// Fuente por red: rtsp, http(s) (HLS de YouTube), tcp o udp.
+fn es_red(video: &str) -> bool {
+    let v = video.to_ascii_lowercase();
+    v.starts_with("rtsp://")
+        || v.starts_with("rtsps://")
+        || v.starts_with("http://")
+        || v.starts_with("https://")
+        || v.starts_with("tcp://")
+        || v.starts_with("udp://")
+}
+
+fn es_dshow(video: &str) -> bool {
+    video.starts_with("dshow:")
+}
+
+/// Cómo viaja el video RTSP hasta el programa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Auto,
+    Tcp,
+    Udp,
+}
+
+impl Transport {
+    pub fn from_str(s: &str) -> Transport {
+        match s.to_ascii_lowercase().as_str() {
+            "tcp" => Transport::Tcp,
+            "udp" => Transport::Udp,
+            _ => Transport::Auto,
+        }
+    }
+
+    fn rtsp(self) -> &'static str {
+        match self {
+            Transport::Udp => "udp",
+            _ => "tcp",
+        }
+    }
+}
+
 /// Milisegundos del reloj del sistema (solo para medir esperas).
 fn ahora_ms() -> u64 {
     std::time::SystemTime::now()
@@ -64,8 +122,8 @@ fn ahora_ms() -> u64 {
 /// Opciones de RTSP para que ffmpeg no quede colgado si la cámara no responde.
 /// `-timeout` es el tiempo máximo de espera de cada operación de socket (µs).
 /// No se usa `-rw_timeout`: este ffmpeg no lo acepta en RTSP y no abre nada.
-fn opciones_rtsp(c: &mut Command) {
-    c.args(["-rtsp_transport", "tcp", "-timeout", "5000000"]);
+fn opciones_rtsp(c: &mut Command, transport: Transport) {
+    c.args(["-rtsp_transport", transport.rtsp(), "-timeout", "5000000"]);
 }
 
 /// Segundos sin cuadros antes de cortar ffmpeg y reconectar.
@@ -108,11 +166,17 @@ fn probe_size_try(ffprobe: &str, video: &str) -> Result<(usize, usize), String> 
 
 /// Lee tamaño, códec y cuadros por segundo de la fuente (archivo o cámara).
 pub fn probe_info(ffprobe: &str, video: &str) -> Result<Probe, String> {
+    probe_info_opts(ffprobe, video, Transport::Auto)
+}
+
+pub fn probe_info_opts(ffprobe: &str, video: &str, transport: Transport) -> Result<Probe, String> {
     let mut c = cmd(ffprobe);
     c.args(["-v", "error"]);
-    if es_rtsp(video) {
+    if es_dshow(video) {
+        c.args(["-f", "dshow"]);
+    } else if es_rtsp(video) {
         // Muchas cámaras solo entregan el video por TCP.
-        opciones_rtsp(&mut c);
+        opciones_rtsp(&mut c, transport);
     }
     c.args([
         "-select_streams",
@@ -121,11 +185,40 @@ pub fn probe_info(ffprobe: &str, video: &str) -> Result<Probe, String> {
         "stream=width,height,codec_name,r_frame_rate",
         "-of",
         "default=noprint_wrappers=1",
-        video,
     ]);
-    let out = c
-        .output()
+    if let Some(dev) = video.strip_prefix("dshow:") {
+        c.args(["-i", &format!("video={dev}")]);
+    } else {
+        c.arg(video);
+    }
+    // ffprobe se cuelga con algunas señales en vivo (por ejemplo un HLS de
+    // YouTube). Se le pone un tope: si no responde, se corta y se reintenta.
+    let mut child = c
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("no se pudo ejecutar ffprobe ({ffprobe}): {e}"))?;
+    let limite = if es_red(video) { 15 } else { 8 };
+    let inicio = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if inicio.elapsed() >= std::time::Duration::from_secs(limite) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "ffprobe no respondió en {limite} s para {video}"
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("ffprobe falló: {e}")),
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("no se pudo leer la salida de ffprobe: {e}"))?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if s.is_empty() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -200,7 +293,16 @@ impl Decoder {
 
     /// Igual que `open_with`, pero devuelve el error en vez de cortar el programa.
     pub fn try_open_with(ffmpeg: &str, ffprobe: &str, video: &str) -> Result<Decoder, String> {
-        let probe = probe_info(ffprobe, video)?;
+        Decoder::try_open_with_opts(ffmpeg, ffprobe, video, Transport::Auto)
+    }
+
+    pub fn try_open_with_opts(
+        ffmpeg: &str,
+        ffprobe: &str,
+        video: &str,
+        transport: Transport,
+    ) -> Result<Decoder, String> {
+        let probe = probe_info_opts(ffprobe, video, transport)?;
         let (w, h) = (probe.w, probe.h);
         if w == 0 || h == 0 {
             return Err(format!("no se pudo leer el tamaño del video: {video}"));
@@ -208,11 +310,18 @@ impl Decoder {
         let frame_bytes = w * h * 3;
         let mut c = cmd(ffmpeg);
         c.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-        if es_rtsp(video) {
+        if es_dshow(video) {
+            c.args(["-f", "dshow"]);
+        } else if es_rtsp(video) {
             c.args(["-fflags", "nobuffer"]);
-            opciones_rtsp(&mut c);
+            opciones_rtsp(&mut c, transport);
         }
-        c.args(["-i", video, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
+        if let Some(dev) = video.strip_prefix("dshow:") {
+            c.args(["-i", &format!("video={dev}")]);
+        } else {
+            c.arg("-i").arg(video);
+        }
+        c.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
         let mut child = c
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -262,7 +371,10 @@ impl Decoder {
 
         // Vigilante: un `read` colgado no se desbloquea solo. Si no llegan
         // cuadros en SIN_CUADROS_SEG, se corta ffmpeg para que el panel reconecte.
-        if es_rtsp(video) {
+        // Vale para toda fuente de red: un HLS de YouTube también se cuelga.
+        if es_red(video) {
+            // Un HLS tarda más en arrancar que un RTSP: se le da más margen.
+            let limite = if es_rtsp(video) { SIN_CUADROS_SEG } else { 20 };
             let (reloj, senal, proceso, log2) =
                 (ultimo.clone(), vivo.clone(), child.clone(), log.clone());
             std::thread::spawn(move || loop {
@@ -271,7 +383,7 @@ impl Decoder {
                     return;
                 }
                 let quieto = ahora_ms().saturating_sub(reloj.load(Ordering::Relaxed)) / 1000;
-                if quieto >= SIN_CUADROS_SEG {
+                if quieto >= limite {
                     if let Ok(mut s) = log2.lock() {
                         s.push_str(&format!(
                             "sin cuadros por {quieto} s: corto ffmpeg para reconectar\n"

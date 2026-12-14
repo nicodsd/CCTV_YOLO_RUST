@@ -17,25 +17,40 @@ COMO EMPEZAR CON EL VISOR
 COMO USAR EL PANEL
 1. Doble clic en CCTVVision-Panel.exe.
 2. Elegi la fuente de video de una de estas formas:
-   - Camara por red: pega la direccion RTSP y toca Abrir.
+   - Camara por red: pega la direccion RTSP y toca Iniciar.
      Ejemplo: rtsp://usuario:clave@192.168.0.10:554/stream1
    - Archivo: toca Archivo... y elegi un video.
-   - Camara ONVIF: escribe usuario y clave, toca "Buscar camaras ONVIF",
+   - Camara ONVIF: prendé el interruptor "Usuario y clave" para que aparezcan
+     los dos campos, escribilos, toca "Buscar camaras ONVIF",
      espera 3 segundos y toca "Usar" en la camara que aparezca.
      El panel le pide la direccion RTSP a la camara y la escribe arriba.
-     Despues toca Abrir.
+     Despues toca Iniciar.
 3. Ajustes: calidad (320 o 480), deteccion, sensibilidad y vision nocturna.
-   Toca "Guardar cambios" para aplicarlos.
+   "Objetos a detectar..." abre las 80 clases del modelo (person, car, bottle,
+   dog, etc.). Toca una para prenderla o apagarla: se aplica al instante, sin
+   cortar el video. "Todos" y "Ninguno" marcan todo de una vez. Conviene dejar
+   prendidas solo las clases que te importan: dibuja menos cajas y cuenta menos
+   objetos. La eleccion se guarda en la linea classes de panel_config.txt;
+   vacia quiere decir todas.
+   Toca "Guardar cambios" para aplicarlos y guardarlos en panel_config.txt.
+   Ese archivo queda al lado del programa y guarda tambien las camaras, la
+   direccion RTSP, la linea A-B y el envio al dashboard. Al abrir el panel otra
+   vez, la configuracion ya esta cargada: elegi la camara y toca Iniciar.
 4. Capturar guarda una foto en la carpeta capturas, al lado del programa.
    Desconectar corta el video y deja el panel sin imagen ni datos.
+   Detener hace lo mismo y ademas cierra los ffmpeg y ffprobe que quedaron
+   abiertos en segundo plano.
    La camara sigue en la lista: toca Abrir para volver a conectarla.
 5. Abajo del video esta "Rendimiento de la camara": velocidad, tiempo por
    cuadro, tamano y formato de la imagen, cuadros leidos, datos decodificados y
    reconexiones. Se actualiza solo. Las barras muestran la velocidad del ultimo
    medio minuto.
 6. Si la camara se corta, el panel reconecta solo, sin limite de intentos y
-   con esperas de 2, 4, 8, 15 y 30 segundos. Si pasan 10 segundos sin cuadros,
-   corta ffmpeg y vuelve a abrir la camara.
+   con esperas de 2, 4, 8, 15 y 30 segundos. Si pasan 10 segundos sin cuadros
+   (20 en un HLS), corta ffmpeg y vuelve a abrir la camara. Tambien vale para
+   YouTube: si el video se queda quieto, el panel pide un enlace nuevo a yt-dlp
+   y siguen los cuadros. ffprobe tiene tope: si no responde en 15 segundos, se
+   corta y el panel reintenta.
    Lo que pasa queda escrito con hora en cctv.log, al lado del programa.
 
 OTRAS FORMAS DE ABRIR UN VIDEO
@@ -84,10 +99,50 @@ models\               el modelo de deteccion (320 y 480)
 ffmpeg\               lector de video (solo en el paquete completo)
 videos\               un video de ejemplo
 
+CONTEO DE AFLUENCIA
+1. En "Afluencia por linea A-B" toca "Dibujar linea A-B".
+2. Toca el punto A sobre el video y despues el punto B.
+3. Toca "Guardar cambios". El video muestra la linea y cada persona con su ID.
+   "Entradas" cuenta las que cruzan hacia B; "Salidas", las que cruzan hacia A.
+   "Invertir entrada/salida" cambia ese sentido sin mover la linea y pone los
+   contadores en cero. "Borrar linea" la saca.
+
+OPCIONES AVANZADAS
+El boton "Opciones avanzadas" abre estos ajustes:
+- Tracking con IDs persistentes: prendido por defecto. Apagalo para no contar.
+- Transporte RTSP: Auto (TCP, mas estable), TCP o UDP.
+- Inferir 1 de cada N cuadros y lote de cuadros: bajan el uso de CPU.
+- Enviar al dashboard web: pega la direccion que termina en /api/events
+  (ejemplo: https://mi-dashboard.vercel.app/api/events). Anda con http y https.
+  Cada 3 segundos manda las personas dentro, las entradas, las salidas y los
+  cruces nuevos con su ID. Cada 2 segundos manda una foto chica de la camara
+  (640 pixeles) a /api/preview. Si el servidor no responde, sigue grabando y
+  prueba de nuevo en el proximo envio.
+- Reenvio web sin recodificar: copia el video a un destino RTSP o HLS con
+  ffmpeg -c copy. Casi no usa CPU.
+Toca "Aplicar y reconectar" para usar los cambios.
+
+AGREGAR ENTRADAS
+El boton "Agregar entrada" abre cuatro opciones:
+- Camara IP: pega la direccion RTSP o HTTP.
+- Webcam y HDMI / USB: escribi el nombre del dispositivo o toca
+  "Buscar dispositivos" y elegi uno.
+- YouTube: pega el link. Necesita yt-dlp instalado (winget install yt-dlp).
+
+SEGUNDO PLANO
+Si minimizas el panel, el video y la deteccion siguen andando. El icono queda en
+la barra de tareas para volver a abrirlo. Si cerras la ventana, el programa termina.
+
+PARA VER LAS CAMARAS EN LA WEB SIN GASTAR CPU
+No recodifiques el video. Reenvia el mismo formato de la camara con
+ffmpeg -c copy (opcion "Reenvio web") a un servidor como go2rtc o MediaMTX, y
+mira ese servidor desde la web. Si la camara tiene un sub-stream mas chico,
+usalo para la vista web: gasta menos red y menos CPU.
+
 PARA QUE NO SE CORTE EN LA NETBOOK
 1. Panel de control > Energia: poner "Nunca" en suspender y en apagar pantalla.
 2. Configuracion > Red > WiFi: desactivar el ahorro de energia del adaptador.
 3. Dejar la ventana del panel a la vista, no minimizada detras de otras.
 
-NOTA: es una version de prueba (Fase 0). El panel todavia no graba video ni
-guarda la lista de camaras al cerrar.
+NOTA: es una version de prueba (Fase 0). El panel no graba video. La
+configuracion (camaras, ajustes y linea A-B) se guarda en panel_config.txt.

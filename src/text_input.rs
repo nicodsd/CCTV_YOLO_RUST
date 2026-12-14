@@ -69,6 +69,15 @@ impl TextInput {
         }
     }
 
+    /// Crea el campo con un texto inicial (por ejemplo, la configuración guardada).
+    pub fn with_text(placeholder: &str, text: &str, cx: &mut Context<Self>) -> Self {
+        let mut input = Self::new(placeholder, cx);
+        input.content = text.to_string().into();
+        let len = input.content.encode_utf16().count();
+        input.selected_range = len..len;
+        input
+    }
+
     pub fn text(&self) -> String {
         self.content.to_string()
     }

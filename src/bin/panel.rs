@@ -11,19 +11,24 @@ mod keys;
 #[path = "../text_input.rs"]
 mod text_input;
 
-use std::collections::VecDeque;
+use std::cell::Cell;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc::{
     self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError,
 };
 use std::time::{Duration, Instant};
 
 use cctv_spike::onvif::{self, Device};
-use cctv_spike::{decode_with, draw_box, faltantes_ffmpeg, ov, resize_nchw, Decoder, Map};
+use cctv_spike::track::{self, Tracker};
+use cctv_spike::{decode_with, draw_box, faltantes_ffmpeg, net, ov, report, resize_nchw, Decoder, Map, Transport, CLASES};
+use std::process::Command;
 use gpui::{
-    div, img, prelude::*, px, rgb, size, App, AppContext, Bounds, Context, Div, Entity,
-    Focusable, FontWeight, MouseButton, MouseDownEvent, ObjectFit, QuitMode, Render, RenderImage,
-    SharedString, Stateful, Styled, Window, WindowBounds, WindowOptions,
+    canvas, div, fill, img, point, prelude::*, px, rgb, size, App, AppContext, Bounds, Context,
+    Div, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent, ObjectFit, PathBuilder,
+    QuitMode, Render, RenderImage, SharedString, Stateful, Styled, Window, WindowBounds,
+    WindowOptions,
 };
 use gpui_platform::application;
 use text_input::TextInput;
@@ -42,6 +47,8 @@ const BAD: u32 = 0xd64545;
 struct Camera {
     name: String,
     url: String,
+    /// Link de YouTube del que salió `url`, para pedir uno nuevo si se corta.
+    yt: Option<String>,
 }
 
 enum Msg {
@@ -56,26 +63,239 @@ enum Msg {
         bytes: u64,
         drops: u64,
         reconexiones: u32,
+        in_count: u32,
+        out_count: u32,
+        ids: usize,
     },
     /// Datos de la fuente que se abrió (códec, tamaño, FPS de la cámara).
     Info { w: u32, h: u32, codec: String, src_fps: f32 },
     Status(String),
     Error(String),
     Devices(Vec<Device>),
+    Sources(Vec<String>),
     Uri(String, String),
     Captured(String),
 }
 
 enum Cmd {
     Capture,
+    /// Nueva línea A→B para contar sin cortar la cámara.
+    Line(Option<(f32, f32, f32, f32)>),
+    /// Invierte qué lado de la línea cuenta como entrada.
+    Flip(bool),
+    /// Qué clases de objeto se dibujan y se cuentan.
+    Classes(Vec<bool>),
+}
+
+/// Configuración que el panel guarda en `panel_config.txt`, al lado del programa.
+#[derive(Clone)]
+struct PanelConfig {
+    cameras: Vec<Camera>,
+    selected: usize,
+    url: String,
+    quality: usize,
+    detect: bool,
+    sens: u32,
+    night: bool,
+    track: bool,
+    infer_every: u32,
+    batch: u32,
+    transport: u8,
+    server_on: bool,
+    server_url: String,
+    restream_on: bool,
+    restream_url: String,
+    line: Option<(f32, f32, f32, f32)>,
+    line_flip: bool,
+    /// Muestra los campos de usuario y clave de la fuente.
+    show_credentials: bool,
+    /// Clases de objeto activas (una por cada nombre de CLASES).
+    classes: Vec<bool>,
+}
+
+impl Default for PanelConfig {
+    fn default() -> Self {
+        Self {
+            cameras: Vec::new(),
+            selected: 0,
+            url: String::new(),
+            quality: 0,
+            detect: true,
+            sens: 85,
+            night: false,
+            track: true,
+            infer_every: 1,
+            batch: 1,
+            transport: 0,
+            server_on: false,
+            server_url: String::new(),
+            restream_on: false,
+            restream_url: String::new(),
+            line: None,
+            line_flip: false,
+            show_credentials: false,
+            classes: vec![true; CLASES.len()],
+        }
+    }
+}
+
+impl PanelConfig {
+    /// Lee `panel_config.txt`. Si falta o está roto, usa los valores por defecto.
+    fn load() -> Self {
+        let mut c = PanelConfig::default();
+        let Some(path) = buscar(&["panel_config.txt"]) else {
+            return c;
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return c;
+        };
+        let mut cams: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        for raw in text.lines() {
+            let row = raw.trim();
+            if row.is_empty() || row.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = row.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim();
+            match key {
+                "url" => c.url = value.to_string(),
+                "selected" => c.selected = value.parse().unwrap_or(0),
+                "quality" => c.quality = value.parse().unwrap_or(0).min(1),
+                "detect" => c.detect = parse_on(value),
+                "sens" => c.sens = value.parse().unwrap_or(85).min(100),
+                "night" => c.night = parse_on(value),
+                "track" => c.track = parse_on(value),
+                "infer_every" => c.infer_every = value.parse().unwrap_or(1).clamp(1, 10),
+                "batch" => c.batch = value.parse().unwrap_or(1).clamp(1, 8),
+                "transport" => {
+                    c.transport = match value {
+                        "tcp" => 1,
+                        "udp" => 2,
+                        _ => 0,
+                    }
+                }
+                "server_on" => c.server_on = parse_on(value),
+                "server_url" => c.server_url = value.to_string(),
+                "restream_on" => c.restream_on = parse_on(value),
+                "restream_url" => c.restream_url = value.to_string(),
+                "line" => c.line = parse_line_points(value),
+                "line_flip" => c.line_flip = parse_on(value),
+                "show_credentials" => c.show_credentials = parse_on(value),
+                "classes" => c.classes = parse_classes(value),
+                _ => {
+                    if let Some(rest) = key.strip_prefix("camera") {
+                        if let Some((idx, field)) = rest.split_once('_') {
+                            if let Ok(i) = idx.parse::<usize>() {
+                                let slot = cams.entry(i).or_default();
+                                if field == "name" {
+                                    slot.0 = value.to_string();
+                                } else if field == "url" {
+                                    slot.1 = value.to_string();
+                                } else if field == "yt" {
+                                    slot.2 = value.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        c.cameras = cams
+            .into_values()
+            .filter(|(_, url, _)| !url.is_empty())
+            .map(|(name, url, yt)| {
+                let name = if name.is_empty() { name_from_url(&url) } else { name };
+                Camera {
+                    name,
+                    url,
+                    yt: if yt.is_empty() { None } else { Some(yt) },
+                }
+            })
+            .collect();
+        if !c.cameras.is_empty() {
+            c.selected = c.selected.min(c.cameras.len() - 1);
+            if c.url.trim().is_empty() {
+                c.url = c.cameras[c.selected].url.clone();
+            }
+        }
+        c
+    }
+}
+
+fn parse_on(value: &str) -> bool {
+    matches!(
+        value.trim().to_lowercase().as_str(),
+        "1" | "true" | "si" | "sí" | "yes" | "on"
+    )
+}
+
+/// Lee la lista de clases activas. Vacío o todas quiere decir todas.
+fn parse_classes(value: &str) -> Vec<bool> {
+    let pedidas: Vec<String> = value
+        .split(',')
+        .map(|n| n.trim().to_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+    if pedidas.is_empty() {
+        return vec![true; CLASES.len()];
+    }
+    CLASES
+        .iter()
+        .map(|n| pedidas.iter().any(|p| p == n))
+        .collect()
+}
+
+/// Texto corto con las clases activas, para mostrar en el panel.
+fn resumen_clases(clases: &[bool]) -> String {
+    let activas: Vec<&str> = CLASES
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| clases.get(*i).copied().unwrap_or(true))
+        .map(|(_, n)| *n)
+        .collect();
+    if activas.is_empty() {
+        return "ninguna".into();
+    }
+    if activas.len() == CLASES.len() {
+        return "todas las del modelo".into();
+    }
+    if activas.len() <= 3 {
+        return activas.join(", ");
+    }
+    format!("{}, {} y {} más", activas[0], activas[1], activas.len() - 2)
+}
+
+fn parse_line_points(value: &str) -> Option<(f32, f32, f32, f32)> {
+    let nums: Vec<f32> = value
+        .split(',')
+        .filter_map(|n| n.trim().parse().ok())
+        .collect();
+    if nums.len() == 4 {
+        Some((nums[0], nums[1], nums[2], nums[3]))
+    } else {
+        None
+    }
 }
 
 struct Params {
     url: String,
+    name: String,
     imgsz: usize,
     conf: f32,
     detect: bool,
     night: bool,
+    track: bool,
+    infer_every: u32,
+    batch: u32,
+    transport: Transport,
+    line: Option<(f32, f32, f32, f32)>,
+    line_flip: bool,
+    classes: Vec<bool>,
+    server: Option<String>,
+    restream: Option<String>,
 }
 
 struct Panel {
@@ -120,20 +340,67 @@ struct Panel {
     fps_hist: VecDeque<f32>,
     stream_start: Instant,
     last_sample: Instant,
+    // Opciones avanzadas y conteo.
+    track: bool,
+    infer_every: u32,
+    batch: u32,
+    transport: u8,
+    server_url: Entity<TextInput>,
+    server_on: bool,
+    restream_url: Entity<TextInput>,
+    restream_on: bool,
+    show_advanced: bool,
+    show_inputs: bool,
+    source_kind: u8,
+    source_input: Entity<TextInput>,
+    dshow_devices: Vec<String>,
+    line: Option<(f32, f32, f32, f32)>,
+    /// Si está activo, cruzar hacia B cuenta como salida.
+    line_flip: bool,
+    /// Muestra los campos de usuario y clave.
+    show_credentials: bool,
+    /// Clases de objeto activas.
+    classes: Vec<bool>,
+    show_classes: bool,
+    /// Link de YouTube que se está resolviendo con yt-dlp.
+    pending_yt: Option<String>,
+    /// Último intento de reconectar por falta de cuadros.
+    recover_at: Instant,
+    draw_mode: u8,
+    temp_a: Option<(f32, f32)>,
+    in_count: u32,
+    out_count: u32,
+    tracks_now: usize,
+    /// Rectángulo del video en la ventana, para pasar los clics a 0..1.
+    video_rect: Rc<Cell<(f32, f32, f32, f32)>>,
 }
 
 impl Panel {
     fn new(msg_rx: Receiver<Msg>, msg_tx: SyncSender<Msg>, initial: Option<String>, cx: &mut Context<Self>) -> Self {
-        let url_input = cx.new(|cx| TextInput::new("rtsp://usuario:clave@192.168.0.10:554/stream1", cx));
+        let cfg = PanelConfig::load();
+        let url_input = cx.new(|cx| {
+            TextInput::with_text("rtsp://usuario:clave@192.168.0.10:554/stream1", &cfg.url, cx)
+        });
         let user_input = cx.new(|cx| TextInput::new("usuario", cx));
         let pass_input = cx.new(|cx| TextInput::new("clave", cx));
+        let server_url = cx.new(|cx| {
+            TextInput::with_text(
+                "https://tu-dashboard.vercel.app/api/events",
+                &cfg.server_url,
+                cx,
+            )
+        });
+        let restream_url = cx.new(|cx| {
+            TextInput::with_text("rtsp://192.168.0.50:8554/preview", &cfg.restream_url, cx)
+        });
+        let source_input = cx.new(|cx| TextInput::new("Dirección, dispositivo o link", cx));
 
         cx.spawn(async move |this, cx| loop {
             let _ = this.update(cx, |panel, cx| {
                 let mut changed = false;
                 loop {
                     match panel.msg_rx.try_recv() {
-                        Ok(Msg::Frame { pixels, w, h, fps, infer_ms, objs, leidos, bytes, drops, reconexiones }) => {
+                        Ok(Msg::Frame { pixels, w, h, fps, infer_ms, objs, leidos, bytes, drops, reconexiones, in_count, out_count, ids }) => {
                             if panel.frame.is_none() {
                                 panel.status = "En vivo".into();
                             }
@@ -142,6 +409,9 @@ impl Panel {
                             panel.bytes_total = bytes;
                             panel.drops = drops;
                             panel.reconexiones = reconexiones;
+                            panel.in_count = in_count;
+                            panel.out_count = out_count;
+                            panel.tracks_now = ids;
                             if panel.last_sample.elapsed() >= Duration::from_millis(500) {
                                 panel.fps_hist.push_back(fps);
                                 if panel.fps_hist.len() > 40 {
@@ -183,6 +453,7 @@ impl Panel {
                             panel.frame = None;
                             panel.connected = false;
                             panel.cmd_tx = None;
+                            panel.pending_yt = None;
                             changed = true;
                         }
                         Ok(Msg::Devices(list)) => {
@@ -195,10 +466,30 @@ impl Panel {
                             panel.devices = list;
                             changed = true;
                         }
+                        Ok(Msg::Sources(list)) => {
+                            panel.dshow_devices = list;
+                            panel.status = if panel.dshow_devices.is_empty() {
+                                "No encontré cámaras ni capturadoras de video.".into()
+                            } else {
+                                format!("{} dispositivo(s) encontrados. Elegí uno.", panel.dshow_devices.len())
+                            };
+                            changed = true;
+                        }
                         Ok(Msg::Uri(name, url)) => {
-                            panel.pending_url = Some(url);
-                            panel.status = format!("{name}: dirección RTSP lista. Tocá Abrir.");
+                            let yt = panel.pending_yt.take();
+                            panel.pending_url = Some(url.clone());
                             panel.error = None;
+                            if let Some(i) = panel.cameras.iter().position(|c| c.url == url) {
+                                panel.selected = i;
+                                if yt.is_some() {
+                                    panel.cameras[i].yt = yt;
+                                }
+                            } else if !url.is_empty() {
+                                panel.cameras.push(Camera { name, url, yt });
+                                panel.selected = panel.cameras.len() - 1;
+                            }
+                            panel.privacy = false;
+                            panel.start(cx);
                             changed = true;
                         }
                         Ok(Msg::Captured(path)) => {
@@ -212,6 +503,26 @@ impl Panel {
                             break;
                         }
                     }
+                }
+                // Vigilante: si la fuente se quedó sin cuadros, reconecta sola.
+                if panel.cmd_tx.is_some()
+                    && panel.connected
+                    && panel.last_frame.elapsed() > Duration::from_secs(15)
+                    && panel.recover_at.elapsed() > Duration::from_secs(30)
+                {
+                    panel.recover_at = Instant::now();
+                    let yt = panel.cameras.get(panel.selected).and_then(|c| c.yt.clone());
+                    match yt {
+                        Some(link) => {
+                            log_step("panel: el video se quedó quieto, pido un enlace nuevo de YouTube");
+                            panel.resolve_youtube(link, cx);
+                        }
+                        None => {
+                            log_step("panel: el video se quedó quieto, reconecto la fuente");
+                            panel.start(cx);
+                        }
+                    }
+                    changed = true;
                 }
                 if changed {
                     cx.notify();
@@ -232,12 +543,12 @@ impl Panel {
             fps: 0.0,
             infer_ms: 0.0,
             objs: 0,
-            cameras: Vec::new(),
-            selected: 0,
-            quality: 0,
-            detect: true,
-            sens: 70,
-            night: false,
+            cameras: cfg.cameras.clone(),
+            selected: cfg.selected,
+            quality: cfg.quality,
+            detect: cfg.detect,
+            sens: cfg.sens,
+            night: cfg.night,
             privacy: false,
             dirty: false,
             busy_onvif: false,
@@ -245,6 +556,32 @@ impl Panel {
             url_input,
             user_input,
             pass_input,
+            server_url,
+            server_on: cfg.server_on,
+            restream_url,
+            restream_on: cfg.restream_on,
+            show_advanced: false,
+            show_inputs: false,
+            source_kind: 0,
+            source_input,
+            dshow_devices: Vec::new(),
+            track: cfg.track,
+            infer_every: cfg.infer_every,
+            batch: cfg.batch,
+            transport: cfg.transport,
+            line: cfg.line,
+            line_flip: cfg.line_flip,
+            show_credentials: cfg.show_credentials,
+            classes: cfg.classes.clone(),
+            show_classes: false,
+            pending_yt: None,
+            recover_at: Instant::now(),
+            draw_mode: 0,
+            temp_a: None,
+            in_count: 0,
+            out_count: 0,
+            tracks_now: 0,
+            video_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
             status: "Elegí una fuente: pega una dirección RTSP, abrí un archivo o buscá cámaras ONVIF.".into(),
             error: None,
             det_total: 0,
@@ -265,11 +602,182 @@ impl Panel {
         };
         if let Some(url) = initial {
             let name = name_from_url(&url);
-            panel.cameras.push(Camera { name, url });
-            panel.selected = 0;
+            panel.cameras.push(Camera { name, url, yt: None });
+            panel.selected = panel.cameras.len() - 1;
+            let _ = save_panel_config(&panel, cx);
             panel.start(cx);
+        } else if !panel.cameras.is_empty() {
+            panel.status = format!(
+                "Configuración cargada: {} cámara(s). Tocá Iniciar para abrir la elegida.",
+                panel.cameras.len()
+            );
         }
         panel
+    }
+
+    fn open_source(&mut self, url: String, cx: &mut Context<Self>) {
+        let url = url.trim().to_string();
+        if url.is_empty() {
+            self.error = Some("La fuente está vacía.".into());
+            cx.notify();
+            return;
+        }
+        let name = name_from_url(&url);
+        if let Some(i) = self.cameras.iter().position(|c| c.url == url) {
+            self.selected = i;
+        } else {
+            self.cameras.push(Camera { name, url: url.clone(), yt: None });
+            self.selected = self.cameras.len() - 1;
+        }
+        self.privacy = false;
+        self.start(cx);
+    }
+
+    fn add_from_input(&mut self, cx: &mut Context<Self>) {
+        let value = self.source_input.read(cx).text().trim().to_string();
+        if value.is_empty() {
+            self.error = Some("Escribí el dato de la fuente.".into());
+            cx.notify();
+            return;
+        }
+        let kind = self.source_kind;
+        self.show_inputs = false;
+        match kind {
+            1 | 2 => self.open_source(format!("dshow:{value}"), cx),
+            3 => self.resolve_youtube(value, cx),
+            _ => self.open_source(value, cx),
+        }
+    }
+
+    fn resolve_youtube(&mut self, link: String, cx: &mut Context<Self>) {
+        self.status = "Resolviendo el video de YouTube...".into();
+        self.error = None;
+        cx.notify();
+        self.pending_yt = Some(link.clone());
+        let tx = self.msg_tx.clone();
+        std::thread::spawn(move || {
+            let mut c = Command::new("yt-dlp");
+            c.args(["-g", "-f", "best[height<=720]/best", &link]);
+            silent(&mut c);
+            match c.output() {
+                Ok(o) if o.status.success() => {
+                    let url = String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if url.is_empty() {
+                        let _ = tx.send(Msg::Error("yt-dlp no devolvió una dirección.".into()));
+                    } else {
+                        let _ = tx.send(Msg::Uri("YouTube".into(), url));
+                    }
+                }
+                Ok(o) => {
+                    let e = String::from_utf8_lossy(&o.stderr)
+                        .lines()
+                        .last()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let _ = tx.send(Msg::Error(format!("No pude leer YouTube (yt-dlp): {e}")));
+                }
+                Err(_) => {
+                    let _ = tx.send(Msg::Error(
+                        "No encuentro yt-dlp. Instalalo para abrir links de YouTube.".into(),
+                    ));
+                }
+            }
+        });
+    }
+
+    fn list_dshow(&mut self, cx: &mut Context<Self>) {
+        self.status = "Buscando cámaras y capturadoras...".into();
+        cx.notify();
+        let tx = self.msg_tx.clone();
+        let ff = buscar(&["ffmpeg/ffmpeg.exe", "ffmpeg.exe"])
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "ffmpeg".into());
+        std::thread::spawn(move || {
+            let mut c = Command::new(ff);
+            c.args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"]);
+            silent(&mut c);
+            let mut list = Vec::new();
+            if let Ok(o) = c.output() {
+                for line in String::from_utf8_lossy(&o.stderr).lines() {
+                    if line.contains("(video)") {
+                        if let (Some(a), Some(b)) = (line.find('"'), line.rfind('"')) {
+                            if b > a {
+                                list.push(line[a + 1..b].to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(Msg::Sources(list));
+        });
+    }
+
+    /// `x` e `y` ya vienen medidos dentro del video.
+    fn on_video_click(&mut self, x: f32, y: f32, vw: f32, vh: f32, cx: &mut Context<Self>) {
+        log_step(&format!(
+            "panel: clic en el video ({x:.1},{y:.1}) de {vw:.1}x{vh:.1} (modo {})",
+            self.draw_mode
+        ));
+        if self.draw_mode == 0 || vw <= 0.0 || vh <= 0.0 {
+            return;
+        }
+        let nx = (x / vw).clamp(0.0, 1.0);
+        let ny = (y / vh).clamp(0.0, 1.0);
+        if self.draw_mode == 1 {
+            self.temp_a = Some((nx, ny));
+            self.draw_mode = 2;
+            // Muestra el punto A sin cortar la cámara.
+            self.send_line(Cmd::Line(Some((nx, ny, nx, ny))));
+            self.status = "Punto A marcado. Ahora tocá el punto B.".into();
+        } else if let Some((ax, ay)) = self.temp_a {
+            self.line = Some((ax, ay, nx, ny));
+            self.draw_mode = 0;
+            self.temp_a = None;
+            self.dirty = true;
+            self.in_count = 0;
+            self.out_count = 0;
+            self.send_line(Cmd::Line(self.line));
+            self.status =
+                "Línea A→B aplicada. Tocá Guardar cambios para conservarla al cerrar.".into();
+        }
+        cx.notify();
+    }
+
+    /// Manda un comando al hilo de video, si hay una cámara abierta.
+    fn send_line(&mut self, cmd: Cmd) {
+        if let Some(tx) = self.cmd_tx.as_ref() {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    /// Guarda la configuración del panel en `panel_config.txt`.
+    fn save_settings(&mut self, cx: &mut Context<Self>) {
+        match save_panel_config(self, cx) {
+            Ok(path) => {
+                self.dirty = false;
+                self.error = None;
+                self.status = format!("Cambios guardados en {}", path.display());
+                log_step(&format!("panel: configuración guardada en {}", path.display()));
+            }
+            Err(e) => {
+                self.error = Some(format!("No pude guardar la configuración: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply(&mut self, cx: &mut Context<Self>) {
+        self.privacy = false;
+        self.start(cx);
+        self.save_settings(cx);
+        self.show_advanced = false;
+        self.show_inputs = false;
     }
 
     fn conf(&self) -> f32 {
@@ -290,12 +798,38 @@ impl Panel {
             cx.notify();
             return;
         };
+        let server = if self.server_on {
+            let s = self.server_url.read(cx).text().trim().to_string();
+            if s.is_empty() { None } else { Some(s) }
+        } else {
+            None
+        };
+        let restream = if self.restream_on {
+            let s = self.restream_url.read(cx).text().trim().to_string();
+            if s.is_empty() { None } else { Some(s) }
+        } else {
+            None
+        };
         let params = Params {
             url: cam.url.clone(),
+            name: cam.name.clone(),
             imgsz: self.imgsz(),
             conf: self.conf(),
             detect: self.detect,
             night: self.night,
+            track: self.track,
+            infer_every: self.infer_every,
+            batch: self.batch,
+            transport: match self.transport {
+                1 => Transport::Tcp,
+                2 => Transport::Udp,
+                _ => Transport::Auto,
+            },
+            line: self.line,
+            line_flip: self.line_flip,
+            classes: self.classes.clone(),
+            server,
+            restream,
         };
         let (tx, rx) = mpsc::sync_channel::<Msg>(4);
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
@@ -308,6 +842,9 @@ impl Panel {
         self.objs = 0;
         self.status = format!("Abriendo {} ...", cam.name);
         self.dirty = false;
+        self.in_count = 0;
+        self.out_count = 0;
+        self.tracks_now = 0;
         self.connected = false;
         self.codec.clear();
         self.src_fps = 0.0;
@@ -319,6 +856,8 @@ impl Panel {
         self.stream_start = Instant::now();
         self.last_sample = Instant::now();
         std::thread::spawn(move || worker(params, tx, cmd_rx));
+        // Lo que se abre queda guardado aunque cierren la app sin tocar Guardar.
+        let _ = save_panel_config(self, cx);
         cx.notify();
     }
 
@@ -331,6 +870,19 @@ impl Panel {
         self.fps = 0.0;
         self.objs = 0;
         self.connected = false;
+        cx.notify();
+    }
+
+    /// Corta el video y cierra los procesos auxiliares que quedaron abiertos.
+    fn stop_background(&mut self, cx: &mut Context<Self>) {
+        let n = cerrar_procesos_hijos();
+        self.disconnect(cx);
+        self.status = if n == 0 {
+            "Detenido. No quedaban procesos en segundo plano.".into()
+        } else {
+            format!("Detenido. Cerré {n} proceso(s) en segundo plano.")
+        };
+        log_step(&format!("panel: detener, cerré {n} proceso(s) en segundo plano"));
         cx.notify();
     }
 
@@ -365,7 +917,7 @@ impl Panel {
         if let Some(i) = self.cameras.iter().position(|c| c.url == url) {
             self.selected = i;
         } else {
-            self.cameras.push(Camera { name, url });
+            self.cameras.push(Camera { name, url, yt: None });
             self.selected = self.cameras.len() - 1;
         }
         self.privacy = false;
@@ -378,7 +930,7 @@ impl Panel {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "archivo".into());
-            self.cameras.push(Camera { name, url: path });
+            self.cameras.push(Camera { name, url: path, yt: None });
             self.selected = self.cameras.len() - 1;
             self.privacy = false;
             self.start(cx);
@@ -439,7 +991,31 @@ impl Panel {
     }
 }
 
+/// Cierra los ffmpeg, ffprobe y yt-dlp que este programa dejó abiertos.
+fn cerrar_procesos_hijos() -> usize {
+    let mut sys = sysinfo::System::new_all();
+    sys.refresh_all();
+    let yo = sysinfo::get_current_pid().ok();
+    let mut cerrados = 0usize;
+    for proceso in sys.processes().values() {
+        let nombre = proceso.name().to_string_lossy().to_lowercase();
+        let auxiliar = nombre.starts_with("ffmpeg")
+            || nombre.starts_with("ffprobe")
+            || nombre.starts_with("yt-dlp");
+        if !auxiliar || yo.is_none() || proceso.parent() != yo {
+            continue;
+        }
+        if proceso.kill() {
+            cerrados += 1;
+        }
+    }
+    cerrados
+}
+
 fn name_from_url(url: &str) -> String {
+    if let Some(dev) = url.strip_prefix("dshow:") {
+        return format!("Cámara {dev}");
+    }
     if let Some(rest) = url.split("://").nth(1) {
         let host = rest.split('/').next().unwrap_or(rest);
         let host = host.rsplit('@').next().unwrap_or(host);
@@ -449,6 +1025,93 @@ fn name_from_url(url: &str) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "Fuente".into())
+}
+
+/// Texto de `panel_config.txt`: ajustes, línea A→B y lista de cámaras.
+fn panel_config_text(p: &Panel, cx: &Context<Panel>) -> String {
+    let mut s = String::new();
+    s.push_str("# Configuracion del panel CCTV.\n");
+    s.push_str("# Se guarda al tocar \"Guardar cambios\". Podes editar a mano.\n");
+    s.push_str(&format!("url = {}\n", p.url_input.read(cx).text().trim()));
+    s.push_str(&format!("selected = {}\n", p.selected));
+    s.push_str(&format!("quality = {}\n", p.quality));
+    s.push_str(&format!("detect = {}\n", if p.detect { "true" } else { "false" }));
+    s.push_str(&format!("sens = {}\n", p.sens));
+    s.push_str(&format!("night = {}\n", if p.night { "true" } else { "false" }));
+    s.push_str(&format!("track = {}\n", if p.track { "true" } else { "false" }));
+    s.push_str(&format!("infer_every = {}\n", p.infer_every));
+    s.push_str(&format!("batch = {}\n", p.batch));
+    s.push_str(&format!(
+        "transport = {}\n",
+        match p.transport {
+            1 => "tcp",
+            2 => "udp",
+            _ => "auto",
+        }
+    ));
+    s.push_str(&format!("server_on = {}\n", if p.server_on { "true" } else { "false" }));
+    s.push_str(&format!("server_url = {}\n", p.server_url.read(cx).text().trim()));
+    s.push_str(&format!("restream_on = {}\n", if p.restream_on { "true" } else { "false" }));
+    s.push_str(&format!(
+        "restream_url = {}\n",
+        p.restream_url.read(cx).text().trim()
+    ));
+    s.push_str(&format!(
+        "line = {}\n",
+        p.line
+            .map(|(ax, ay, bx, by)| format!("{ax:.3},{ay:.3},{bx:.3},{by:.3}"))
+            .unwrap_or_default()
+    ));
+    s.push_str(&format!(
+        "line_flip = {}\n",
+        if p.line_flip { "true" } else { "false" }
+    ));
+    s.push_str(&format!(
+        "show_credentials = {}\n",
+        if p.show_credentials { "true" } else { "false" }
+    ));
+    let activas: Vec<&str> = CLASES
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| p.classes.get(*i).copied().unwrap_or(true))
+        .map(|(_, n)| *n)
+        .collect();
+    // Vacío quiere decir todas.
+    let lista_clases = if activas.len() == CLASES.len() {
+        String::new()
+    } else {
+        activas.join(", ")
+    };
+    s.push_str(&format!("classes = {lista_clases}\n"));
+    for (i, cam) in p.cameras.iter().enumerate() {
+        s.push_str(&format!("camera{i}_name = {}\n", cam.name));
+        s.push_str(&format!("camera{i}_url = {}\n", cam.url));
+        if let Some(yt) = cam.yt.as_ref() {
+            s.push_str(&format!("camera{i}_yt = {yt}\n"));
+        }
+    }
+    s
+}
+
+/// Escribe la configuración junto al programa. Si esa carpeta no se puede
+/// escribir, usa la carpeta actual.
+fn save_panel_config(p: &Panel, cx: &Context<Panel>) -> Result<PathBuf, String> {
+    let text = panel_config_text(p, cx);
+    let mut candidates = vec![exe_dir().join("panel_config.txt")];
+    if let Ok(cwd) = std::env::current_dir() {
+        let alt = cwd.join("panel_config.txt");
+        if !candidates.contains(&alt) {
+            candidates.push(alt);
+        }
+    }
+    let mut last = String::new();
+    for path in candidates {
+        match std::fs::write(&path, &text) {
+            Ok(()) => return Ok(path),
+            Err(e) => last = format!("{}: {e}", path.display()),
+        }
+    }
+    Err(last)
 }
 
 // ---------- piezas de interfaz ----------
@@ -573,6 +1236,582 @@ fn stat(title: &str, value: String, sub: String) -> Div {
                 .child(SharedString::from(value)),
         )
         .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child(SharedString::from(sub)))
+}
+
+fn transport_btn(value: u8, label: &'static str, panel: &Panel, cx: &mut Context<Panel>) -> Stateful<Div> {
+    let activo = panel.transport == value;
+    div()
+        .id(SharedString::from(format!("tr-{value}")))
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(26.))
+        .px(px(12.))
+        .rounded_md()
+        .cursor_pointer()
+        .text_size(px(11.))
+        .when(activo, |d| d.bg(rgb(ACCENT)).text_color(rgb(0xffffff)))
+        .when(!activo, |d| d.bg(rgb(SOFT)).text_color(rgb(INK)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |panel, _: &MouseDownEvent, _w, cx| {
+                panel.transport = value;
+                panel.dirty = true;
+                cx.notify();
+            }),
+        )
+        .child(SharedString::from(label))
+}
+
+fn step_btn(id: &str, label: &'static str, delta: i32, f: fn(&mut Panel, i32), cx: &mut Context<Panel>) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(format!("step-{id}")))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .rounded_md()
+        .bg(rgb(SOFT))
+        .cursor_pointer()
+        .text_size(px(14.))
+        .text_color(rgb(INK))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |panel, _: &MouseDownEvent, _w, cx| {
+                f(panel, delta);
+                panel.dirty = true;
+                cx.notify();
+            }),
+        )
+        .child(SharedString::from(label))
+}
+
+fn advanced_modal(panel: &Panel, cx: &mut Context<Panel>) -> Div {
+    let titulo = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(INK))
+                .child("Opciones avanzadas"),
+        )
+        .child(button("adv-close", "Cerrar", false, cx.listener(
+            |panel, _: &MouseDownEvent, _w, cx| {
+                panel.show_advanced = false;
+                cx.notify();
+            },
+        )));
+
+    let tracking = row()
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(INK))
+                .child("Tracking con IDs persistentes"),
+        )
+        .child(toggle("adv-track", panel.track, cx.listener(
+            |panel, _: &MouseDownEvent, _w, cx| {
+                panel.track = !panel.track;
+                panel.dirty = true;
+                cx.notify();
+            },
+        )));
+
+    let transport = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_size(px(12.)).text_color(rgb(INK)).child("Transporte RTSP"))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .child(transport_btn(0, "Auto", panel, cx))
+                .child(transport_btn(1, "TCP", panel, cx))
+                .child(transport_btn(2, "UDP", panel, cx)),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(rgb(MUTED))
+                .child("Auto usa TCP, que es más estable. UDP puede servir para cámaras ONVIF."),
+        );
+
+    let infer = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_between()
+                .text_size(px(12.))
+                .text_color(rgb(INK))
+                .child("Inferir 1 de cada N cuadros")
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .child(SharedString::from(format!("{}", panel.infer_every))),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(step_btn("ie-menos", "−", -1, |p, d| {
+                    p.infer_every = (p.infer_every as i32 + d).clamp(1, 30) as u32
+                }, cx))
+                .child(step_btn("ie-mas", "+", 1, |p, d| {
+                    p.infer_every = (p.infer_every as i32 + d).clamp(1, 30) as u32
+                }, cx)),
+        );
+
+    let lote = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_between()
+                .text_size(px(12.))
+                .text_color(rgb(INK))
+                .child("Lote de cuadros (batch_size)")
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .child(SharedString::from(format!("{}", panel.batch))),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(step_btn("ba-menos", "−", -1, |p, d| {
+                    p.batch = (p.batch as i32 + d).clamp(1, 8) as u32
+                }, cx))
+                .child(step_btn("ba-mas", "+", 1, |p, d| {
+                    p.batch = (p.batch as i32 + d).clamp(1, 8) as u32
+                }, cx)),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(rgb(MUTED))
+                .child("Los dos bajan la frecuencia de inferencia y el consumo de CPU."),
+        );
+
+    let server = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            row()
+                .child(div().text_size(px(12.)).text_color(rgb(INK)).child("Enviar conteo a un servidor"))
+                .child(toggle("adv-server", panel.server_on, cx.listener(
+                    |panel, _: &MouseDownEvent, _w, cx| {
+                        panel.server_on = !panel.server_on;
+                        cx.notify();
+                    },
+                ))),
+        )
+        .child(input_box(panel.server_url.clone()))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(rgb(MUTED))
+                .child("Poné la dirección del dashboard terminada en /api/events. Manda el conteo y las entradas cada 3 s, y una vista previa cada 2 s. Acepta http y https."),
+        );
+
+    let restream = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            row()
+                .child(div().text_size(px(12.)).text_color(rgb(INK)).child("Reenvío web sin recodificar"))
+                .child(toggle("adv-restream", panel.restream_on, cx.listener(
+                    |panel, _: &MouseDownEvent, _w, cx| {
+                        panel.restream_on = !panel.restream_on;
+                        cx.notify();
+                    },
+                ))),
+        )
+        .child(input_box(panel.restream_url.clone()))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(rgb(MUTED))
+                .child("ffmpeg -c copy a un destino RTSP/HLS: casi no usa CPU. Para la web conviene el sub-stream de la cámara."),
+        );
+
+    let footer = div()
+        .flex()
+        .flex_row()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .child(button("adv-apply", "Aplicar y reconectar", true, cx.listener(
+                    |panel, _: &MouseDownEvent, _w, cx| panel.apply(cx),
+                ))),
+        );
+
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgba(0x0c0e1299))
+        .child(
+            div()
+                .id("adv-modal")
+                .w(px(520.))
+                .max_h(px(680.))
+                .overflow_y_scroll()
+                .bg(rgb(CARD))
+                .border_1()
+                .border_color(rgb(LINE))
+                .rounded_xl()
+                .p(px(18.))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(titulo)
+                .child(tracking)
+                .child(transport)
+                .child(infer)
+                .child(lote)
+                .child(server)
+                .child(restream)
+                .child(footer),
+        )
+}
+
+/// Ventana para elegir qué clases de objeto se dibujan y se cuentan.
+fn classes_modal(panel: &Panel, cx: &mut Context<Panel>) -> Div {
+    let titulo = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(INK))
+                .child("Objetos a detectar"),
+        )
+        .child(button("cls-close", "Cerrar", false, cx.listener(
+            |panel, _: &MouseDownEvent, _w, cx| {
+                panel.show_classes = false;
+                cx.notify();
+            },
+        )));
+
+    let mut chips = div().flex().flex_row().flex_wrap().gap_2();
+    for (i, nombre) in CLASES.iter().enumerate() {
+        let activo = panel.classes.get(i).copied().unwrap_or(true);
+        chips = chips.child(
+            div()
+                .id(SharedString::from(format!("cls-{i}")))
+                .px(px(10.))
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .cursor_pointer()
+                .text_size(px(11.))
+                .when(activo, |d| d.bg(rgb(ACCENT)).text_color(rgb(0xffffff)))
+                .when(!activo, |d| d.bg(rgb(SOFT)).text_color(rgb(MUTED)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |panel, _: &MouseDownEvent, _w, cx| {
+                        if let Some(v) = panel.classes.get_mut(i) {
+                            *v = !*v;
+                        }
+                        panel.dirty = true;
+                        panel.send_line(Cmd::Classes(panel.classes.clone()));
+                        cx.notify();
+                    }),
+                )
+                .child(SharedString::from(*nombre)),
+        );
+    }
+
+    let footer = div()
+        .flex()
+        .flex_row()
+        .gap_2()
+        .child(div().flex_1().child(button("cls-all", "Todos", false, cx.listener(
+            |panel, _: &MouseDownEvent, _w, cx| {
+                panel.classes = vec![true; CLASES.len()];
+                panel.dirty = true;
+                panel.send_line(Cmd::Classes(panel.classes.clone()));
+                cx.notify();
+            },
+        ))))
+        .child(div().flex_1().child(button("cls-none", "Ninguno", false, cx.listener(
+            |panel, _: &MouseDownEvent, _w, cx| {
+                panel.classes = vec![false; CLASES.len()];
+                panel.dirty = true;
+                panel.send_line(Cmd::Classes(panel.classes.clone()));
+                cx.notify();
+            },
+        ))));
+
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgba(0x0c0e1299))
+        .child(
+            div()
+                .id("cls-modal")
+                .w(px(520.))
+                .max_h(px(620.))
+                .overflow_y_scroll()
+                .bg(rgb(CARD))
+                .border_1()
+                .border_color(rgb(LINE))
+                .rounded_xl()
+                .p(px(18.))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(titulo)
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(MUTED))
+                        .child("Tocá un objeto para prenderlo o apagarlo. Se aplica al instante."),
+                )
+                .child(chips)
+                .child(footer),
+        )
+}
+
+fn inputs_modal(panel: &Panel, cx: &mut Context<Panel>) -> Div {
+    let tipos: [(u8, &str); 4] = [(0, "Cámara IP"), (1, "Webcam"), (2, "HDMI / USB"), (3, "YouTube")];
+    let mut chips = div().flex().flex_row().gap_2();
+    for (v, t) in tipos {
+        let activo = panel.source_kind == v;
+        chips = chips.child(
+            div()
+                .id(SharedString::from(format!("src-{v}")))
+                .px(px(12.))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .when(activo, |d| d.bg(rgb(ACCENT)).text_color(rgb(0xffffff)))
+                .when(!activo, |d| d.bg(rgb(SOFT)).text_color(rgb(INK)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |panel, _: &MouseDownEvent, _w, cx| {
+                        panel.source_kind = v;
+                        cx.notify();
+                    }),
+                )
+                .child(SharedString::from(t)),
+        );
+    }
+
+    let ayuda = match panel.source_kind {
+        1 | 2 => "Escribí o elegí el nombre del dispositivo (ej. Integrated Camera).",
+        3 => "Pegá el link de YouTube. Necesita yt-dlp instalado.",
+        _ => "Pegá la dirección RTSP o HTTP de la cámara.",
+    };
+
+    let mut lista = div().flex().flex_col().gap_1();
+    for (i, d) in panel.dshow_devices.iter().take(6).enumerate() {
+        let name = d.clone();
+        lista = lista.child(
+            div()
+                .id(SharedString::from(format!("ds-{i}")))
+                .h(px(24.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded_md()
+                .bg(rgb(SOFT))
+                .cursor_pointer()
+                .text_size(px(11.))
+                .text_color(rgb(INK))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |panel, _: &MouseDownEvent, _w, cx| {
+                        panel.show_inputs = false;
+                        panel.open_source(format!("dshow:{name}"), cx);
+                    }),
+                )
+                .child(SharedString::from(d.clone())),
+        );
+    }
+
+    let buscar_dev = if panel.source_kind == 1 || panel.source_kind == 2 {
+        Some(div().child(button("src-scan", "Buscar dispositivos", false, cx.listener(
+            |panel, _: &MouseDownEvent, _w, cx| panel.list_dshow(cx),
+        ))))
+    } else {
+        None
+    };
+
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgba(0x0c0e1299))
+        .child(
+            div()
+                .id("src-modal")
+                .w(px(460.))
+                .max_h(px(560.))
+                .overflow_y_scroll()
+                .bg(rgb(CARD))
+                .border_1()
+                .border_color(rgb(LINE))
+                .rounded_xl()
+                .p(px(18.))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(INK))
+                                .child("Agregar entrada"),
+                        )
+                        .child(button("src-close", "Cerrar", false, cx.listener(
+                            |panel, _: &MouseDownEvent, _w, cx| {
+                                panel.show_inputs = false;
+                                cx.notify();
+                            },
+                        ))),
+                )
+                .child(chips)
+                .child(input_box(panel.source_input.clone()))
+                .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child(ayuda))
+                .when_some(buscar_dev, |d, b| d.child(b))
+                .child(lista)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(button("src-add", "Agregar y abrir", true, cx.listener(
+                                    |panel, _: &MouseDownEvent, _w, cx| panel.add_from_input(cx),
+                                ))),
+                        ),
+                ),
+        )
+}
+
+fn silent(c: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    let _ = c;
+}
+
+fn json_escape(s: &str) -> String {
+    report::json_escape(s)
+}
+
+enum Job {
+    Packet { url: String, body: String },
+    Preview { url: String, body: Vec<u8>, camera: String },
+}
+
+/// Un hilo manda los paquetes y otro manda las imágenes. El de imágenes tiene
+/// lugar para una sola: si está ocupado, el cuadro viejo se descarta.
+fn start_reporters() -> (SyncSender<Job>, SyncSender<Job>) {
+    let (pkt_tx, pkt_rx) = mpsc::sync_channel::<Job>(8);
+    let (img_tx, img_rx) = mpsc::sync_channel::<Job>(1);
+    std::thread::spawn(move || {
+        while let Ok(Job::Packet { url, body }) = pkt_rx.recv() {
+            match net::post(&url, "application/json", body.as_bytes()) {
+                Ok(code) if (200..300).contains(&code) => {}
+                Ok(code) => log_step(&format!("panel: el dashboard respondió {code}")),
+                Err(e) => log_step(&format!("panel: no pude enviar el conteo: {e}")),
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        while let Ok(Job::Preview { url, body, camera }) = img_rx.recv() {
+            let full = format!("{url}?camera={}", net::url_encode(&camera));
+            match net::post(&full, "image/jpeg", &body) {
+                Ok(code) if (200..300).contains(&code) => {}
+                Ok(code) => log_step(&format!("panel: la vista previa respondió {code}")),
+                Err(e) => log_step(&format!("panel: no pude enviar la vista previa: {e}")),
+            }
+        }
+    });
+    (pkt_tx, img_tx)
+}
+
+fn iso_local() -> String {
+    let t = local_now();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
+}
+
+/// Vista previa liviana: hasta 640 píxeles de ancho, JPEG de calidad 60.
+fn jpeg_preview(rgba: &[u8], w: usize, h: usize, max_w: u32, quality: u8) -> Option<Vec<u8>> {
+    use image::ImageEncoder;
+    let img = image::RgbaImage::from_raw(w as u32, h as u32, rgba.to_vec())?;
+    let nw = max_w.min(w as u32).max(1);
+    let nh = ((h as u32 * nw) / (w as u32).max(1)).max(1);
+    let small = if (nw, nh) == (w as u32, h as u32) {
+        img
+    } else {
+        image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle)
+    };
+    let mut buf = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
+    enc.encode_image(&small).ok()?;
+    Some(buf)
 }
 
 #[repr(C)]
@@ -701,6 +1940,20 @@ impl Render for Panel {
                     .items_center()
                     .gap_3()
                     .child(tabs)
+                    .child(button("add-src", "Agregar entrada", false, cx.listener(
+                        |panel, _: &MouseDownEvent, _w, cx| {
+                            panel.show_inputs = true;
+                            panel.show_advanced = false;
+                            cx.notify();
+                        },
+                    )))
+                    .child(button("advanced", "Opciones avanzadas", false, cx.listener(
+                        |panel, _: &MouseDownEvent, _w, cx| {
+                            panel.show_advanced = true;
+                            panel.show_inputs = false;
+                            cx.notify();
+                        },
+                    )))
                     .child(
                         div()
                             .flex()
@@ -884,6 +2137,24 @@ impl Render for Panel {
                             .flex()
                             .flex_col()
                             .gap_1()
+                            .child(button("classes", "Objetos a detectar...", false, cx.listener(
+                                |panel, _: &MouseDownEvent, _w, cx| {
+                                    panel.show_classes = true;
+                                    cx.notify();
+                                },
+                            )))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(MUTED))
+                                    .child(SharedString::from(resumen_clases(&self.classes))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
                             .child(
                                 div()
                                     .flex()
@@ -928,7 +2199,7 @@ impl Render for Panel {
                                     .flex_row()
                                     .gap_2()
                                     .child(
-                                        div().flex_1().child(button("open", "Abrir", true, cx.listener(
+                                        div().flex_1().child(button("open", "Iniciar", true, cx.listener(
                                             |panel, _: &MouseDownEvent, _w, cx| panel.open_url(cx),
                                         ))),
                                     )
@@ -938,17 +2209,46 @@ impl Render for Panel {
                                         ))),
                                     ),
                             )
-                            .child(button_bad("disconnect", "Desconectar", cx.listener(
-                                |panel, _: &MouseDownEvent, _w, cx| panel.disconnect(cx),
-                            )))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .gap_2()
-                                    .child(div().flex_1().child(input_box(self.user_input.clone())))
-                                    .child(div().flex_1().child(input_box(self.pass_input.clone()))),
+                                    .child(div().flex_1().child(button_bad(
+                                        "disconnect",
+                                        "Desconectar",
+                                        cx.listener(|panel, _: &MouseDownEvent, _w, cx| panel.disconnect(cx)),
+                                    )))
+                                    .child(div().flex_1().child(button_bad(
+                                        "stop",
+                                        "Detener",
+                                        cx.listener(|panel, _: &MouseDownEvent, _w, cx| panel.stop_background(cx)),
+                                    ))),
                             )
+                            .child(
+                                row().child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(MUTED))
+                                        .child("Usuario y clave"),
+                                )
+                                .child(toggle("creds", self.show_credentials, cx.listener(
+                                    |panel, _: &MouseDownEvent, _w, cx| {
+                                        panel.show_credentials = !panel.show_credentials;
+                                        cx.notify();
+                                    },
+                                ))),
+                            )
+                            .when(self.show_credentials, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap_2()
+                                        .child(div().flex_1().child(input_box(self.user_input.clone())))
+                                        .child(div().flex_1().child(input_box(self.pass_input.clone()))),
+                                )
+                            })
                             .child(button("onvif", "Buscar cámaras ONVIF", false, cx.listener(
                                 |panel, _: &MouseDownEvent, _w, cx| panel.discover(cx),
                             )))
@@ -971,6 +2271,7 @@ impl Render for Panel {
                             |panel, _: &MouseDownEvent, _w, cx| {
                                 panel.privacy = false;
                                 panel.start(cx);
+                                panel.save_settings(cx);
                             },
                         ))),
                     ),
@@ -978,6 +2279,14 @@ impl Render for Panel {
 
         // Columna derecha: video, datos y gráfico.
         let ratio = if self.fh > 0 { self.fw as f32 / self.fh as f32 } else { 16.0 / 9.0 };
+        let video_rect = self.video_rect.clone();
+        // La línea también se dibuja encima del video desde la ventana:
+        // así se ve al instante, sin esperar al cuadro siguiente.
+        let overlay_line = self.line;
+        let overlay_a = self
+            .temp_a
+            .or_else(|| overlay_line.map(|(ax, ay, _, _)| (ax, ay)));
+        let overlay_b = overlay_line.map(|(_, _, bx, by)| (bx, by));
         let video = div()
             .id("columna-derecha")
             .flex()
@@ -1002,13 +2311,90 @@ impl Render for Panel {
                             .bg(rgb(0x0c0e12))
                             .child(
                                 div()
+                                    .relative()
                                     .h_full()
                                     .aspect_ratio(ratio)
                                     .overflow_hidden()
                                     .rounded_lg()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |panel, ev: &MouseDownEvent, _w, cx| {
+                                            // El evento viene en coordenadas de la ventana:
+                                            // se le resta el origen real del video.
+                                            let (ox, oy, vw, vh) = panel.video_rect.get();
+                                            panel.on_video_click(
+                                                f32::from(ev.position.x) - ox,
+                                                f32::from(ev.position.y) - oy,
+                                                vw,
+                                                vh,
+                                                cx,
+                                            )
+                                        }),
+                                    )
                                     .when_some(self.frame.clone(), |d, frame| {
                                         d.child(img(frame).size_full().object_fit(ObjectFit::Contain))
                                     })
+                                    .child(
+                                        // Guarda el rectángulo real del video para ubicar A y B.
+                                        canvas(
+                                            move |bounds: Bounds<gpui::Pixels>, _window, _cx| {
+                                                video_rect.set((
+                                                    f32::from(bounds.origin.x),
+                                                    f32::from(bounds.origin.y),
+                                                    f32::from(bounds.size.width),
+                                                    f32::from(bounds.size.height),
+                                                ));
+                                            },
+                                            move |bounds: Bounds<gpui::Pixels>,
+                                                  _state,
+                                                  window,
+                                                  _cx| {
+                                                let color = rgb(0xffd400);
+                                                let at = |p: (f32, f32)| {
+                                                    point(
+                                                        bounds.origin.x
+                                                            + px(f32::from(bounds.size.width) * p.0),
+                                                        bounds.origin.y
+                                                            + px(f32::from(bounds.size.height) * p.1),
+                                                    )
+                                                };
+                                                if let Some((ax, ay, bx, by)) = overlay_line {
+                                                    let mut path = PathBuilder::stroke(px(2.));
+                                                    path.move_to(at((ax, ay)));
+                                                    path.line_to(at((bx, by)));
+                                                    if let Ok(path) = path.build() {
+                                                        window.paint_path(path, color);
+                                                    }
+                                                }
+                                                let dots = match (overlay_a, overlay_b) {
+                                                    (Some(a), Some(b)) => vec![a, b],
+                                                    (Some(a), None) => vec![a],
+                                                    (None, Some(b)) => vec![b],
+                                                    (None, None) => Vec::new(),
+                                                };
+                                                for (dx, dy) in dots {
+                                                    let center = at((dx, dy));
+                                                    let origin = point(
+                                                        center.x - px(4.),
+                                                        center.y - px(4.),
+                                                    );
+                                                    window.paint_quad(fill(
+                                                        Bounds {
+                                                            origin,
+                                                            size: size(px(8.), px(8.)),
+                                                        },
+                                                        color,
+                                                    ));
+                                                }
+                                            },
+                                        )
+                                        // Sin top/left la capa se ubica después del video
+                                        // y quedaba corrida un alto entero hacia abajo.
+                                        .absolute()
+                                        .top(px(0.))
+                                        .left(px(0.))
+                                        .size_full(),
+                                    )
                                     .when(self.frame.is_none(), |d| {
                                         d.flex().items_center().justify_center().px(px(16.)).child(
                                             div()
@@ -1017,7 +2403,7 @@ impl Render for Panel {
                                                 .child(SharedString::from(if self.privacy {
                                                     "Modo privacidad activo".to_string()
                                                 } else {
-                                                    "Sin video. Elegí una fuente y tocá Abrir.".to_string()
+                                                    "Sin video. Elegí una fuente y tocá Iniciar.".to_string()
                                                 })),
                                         )
                                     }),
@@ -1050,6 +2436,27 @@ impl Render for Panel {
                                             .child(SharedString::from(format!("{date} · {cam_name}"))),
                                     ),
                             )
+                            .when(self.draw_mode > 0, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(10.))
+                                        .left(px(10.))
+                                        .px(px(8.))
+                                        .h(px(22.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded_full()
+                                        .bg(gpui::rgba(0xd6a400ee))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(0x101010))
+                                        .child(if self.draw_mode == 1 {
+                                            "Tocá el punto A"
+                                        } else {
+                                            "Tocá el punto B"
+                                        }),
+                                )
+                            })
                             .child(
                                 div()
                                     .absolute()
@@ -1157,6 +2564,115 @@ impl Render for Panel {
                                 )
                             })),
                     ),
+            )
+            .child(
+                card().p(px(14.)).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(INK))
+                                        .child("Afluencia por línea A→B"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(MUTED))
+                                        .child(if self.line.is_some() { "línea activa" } else { "sin línea" }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(stat(
+                                    "Entradas",
+                                    self.in_count.to_string(),
+                                    if self.line_flip { "cruzaron hacia A" } else { "cruzaron hacia B" }.into(),
+                                ))
+                                .child(stat(
+                                    "Salidas",
+                                    self.out_count.to_string(),
+                                    if self.line_flip { "cruzaron hacia B" } else { "cruzaron hacia A" }.into(),
+                                ))
+                                .child(stat("Ahora", self.tracks_now.to_string(), "objetos con ID".into())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(button(
+                                    "draw",
+                                    if self.draw_mode > 0 { "Marcá A y B en el video" } else { "Dibujar línea A→B" },
+                                    false,
+                                    cx.listener(|panel, _: &MouseDownEvent, _w, cx| {
+                                        panel.draw_mode = 1;
+                                        panel.temp_a = None;
+                                        panel.status = "Tocá el punto A sobre el video.".into();
+                                        panel.show_advanced = false;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_bad(
+                                    "flip",
+                                    "Invertir entrada/salida",
+                                    cx.listener(|panel, _: &MouseDownEvent, _w, cx| {
+                                        if panel.line.is_some() {
+                                            panel.line_flip = !panel.line_flip;
+                                            panel.in_count = 0;
+                                            panel.out_count = 0;
+                                            panel.dirty = true;
+                                            panel.send_line(Cmd::Flip(panel.line_flip));
+                                            panel.status = if panel.line_flip {
+                                                "Ahora cruzar hacia B cuenta como salida. Guardá si querés conservarlo."
+                                                    .into()
+                                            } else {
+                                                "Ahora cruzar hacia B cuenta como entrada. Guardá si querés conservarlo."
+                                                    .into()
+                                            };
+                                        } else {
+                                            panel.status = "Primero dibujá la línea A→B.".into();
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_bad(
+                                    "clearline",
+                                    "Borrar línea",
+                                    cx.listener(|panel, _: &MouseDownEvent, _w, cx| {
+                                        panel.line = None;
+                                        panel.draw_mode = 0;
+                                        panel.temp_a = None;
+                                        panel.dirty = true;
+                                        panel.send_line(Cmd::Line(None));
+                                        panel.status = "Línea borrada. Guardá para conservarla.".into();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(MUTED))
+                                .child(if self.track {
+                                    "IDs persistentes activos"
+                                } else {
+                                    "Activá el tracking en Opciones avanzadas para contar"
+                                }),
+                        ),
+                ),
             )
             .child({
                 let secs = self.stream_start.elapsed().as_secs_f32().max(1.0);
@@ -1369,6 +2885,7 @@ impl Render for Panel {
             .size_full()
             .bg(rgb(BG))
             .text_color(rgb(INK))
+            .relative()
             .key_context(keys::CTX_PANEL)
             .on_action(cx.listener(|_, _: &keys::FocusNext, window, cx| {
                 window.focus_next(cx);
@@ -1405,6 +2922,9 @@ impl Render for Panel {
                     .child(left)
                     .child(video),
             )
+            .when(self.show_advanced, |d| d.child(advanced_modal(self, cx)))
+            .when(self.show_inputs, |d| d.child(inputs_modal(self, cx)))
+            .when(self.show_classes, |d| d.child(classes_modal(self, cx)))
     }
 }
 
@@ -1543,7 +3063,7 @@ fn esperar(cmd_rx: &Receiver<Cmd>, secs: u64) -> bool {
             return true;
         }
         match cmd_rx.recv_timeout(rest) {
-            Ok(Cmd::Capture) => continue,
+            Ok(Cmd::Capture) | Ok(Cmd::Line(_)) | Ok(Cmd::Flip(_)) | Ok(Cmd::Classes(_)) => continue,
             Err(RecvTimeoutError::Timeout) => return true,
             Err(RecvTimeoutError::Disconnected) => return false,
         }
@@ -1638,11 +3158,21 @@ fn video(p: Params, tx: SyncSender<Msg>, cmd_rx: Receiver<Cmd>) {
     let mut reconexiones = 0u32;
 
     let mut espera = 2u64;
+    // El conteo sigue entre reconexiones: un corte no borra lo ya contado.
+    let mut in_count = 0u32;
+    let mut out_count = 0u32;
+    let mut posted = 0u32;
+    let mut last_post = Instant::now();
+    let mut last_preview = Instant::now() - Duration::from_secs(30);
+    // Eventos que todavía no se enviaron al dashboard. Se vacían en cada paquete.
+    let mut pending: VecDeque<String> = VecDeque::new();
+    let (pkt_tx, preview_tx) = start_reporters();
+    let preview_endpoint = p.server.as_deref().map(report::preview_url);
     loop {
         let mut abierto = None;
         let mut ultimo_err = String::new();
         for (ff, fp) in &candidatos {
-            match Decoder::try_open_with(ff, fp, &p.url) {
+            match Decoder::try_open_with_opts(ff, fp, &p.url, p.transport) {
                 Ok(d) => {
                     abierto = Some(d);
                     break;
@@ -1692,22 +3222,64 @@ fn video(p: Params, tx: SyncSender<Msg>, cmd_rx: Receiver<Cmd>) {
         let mut n = 0usize;
         let mut last_pixels: Vec<u8> = Vec::new();
 
+        let mut last_dets: Vec<cctv_spike::Det> = Vec::new();
+        let mut frame_i: u64 = 0;
+        let cada = (p.infer_every.max(1) as u64) * (p.batch.max(1) as u64);
+        let mut line_px = p.line.map(|(ax, ay, bx, by)| {
+            (ax * w as f32, ay * h as f32, bx * w as f32, by * h as f32)
+        });
+        let mut flip = p.line_flip;
+        let mut clases = p.classes.clone();
+        let mut tracker = Tracker::for_frame(w, h);
+        let mut restream_child: Option<std::process::Child> = None;
+        if let Some(target) = &p.restream {
+            let hay_rtsp = p.url.starts_with("rtsp://") || p.url.starts_with("rtsps://");
+            if hay_rtsp {
+                let ff = candidatos
+                    .first()
+                    .map(|(f, _)| f.clone())
+                    .unwrap_or_else(|| "ffmpeg".into());
+                let mut rc = Command::new(ff);
+                rc.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i", &p.url, "-c", "copy", "-f"]);
+                if target.starts_with("rtsp://") || target.starts_with("rtsps://") {
+                    rc.arg("rtsp");
+                } else {
+                    rc.arg("hls");
+                }
+                rc.arg(target);
+                silent(&mut rc);
+                match rc.spawn() {
+                    Ok(c) => {
+                        log_step("panel: reenvío web iniciado");
+                        restream_child = Some(c);
+                    }
+                    Err(e) => log_step(&format!("panel: no pude iniciar el reenvío web: {e}")),
+                }
+            }
+        }
+
         while let Ok(rgb) = decoder.rx.recv() {
             let t = Instant::now();
             let mut dets = Vec::new();
             if p.detect {
-                resize_nchw(&rgb, w, h, input, imgsz, imgsz);
-                let (dims, out) = unsafe { ovi.infer() };
-                let rows = dims.get(1).copied().unwrap_or(84) as usize;
-                let cols = dims.get(2).copied().unwrap_or(2100) as usize;
-                dets = decode_with(
-                    unsafe { std::slice::from_raw_parts(out, rows * cols) },
-                    rows,
-                    cols,
-                    Map::squeeze(w, h, imgsz),
-                    p.conf,
-                );
+                if frame_i % cada == 0 {
+                    resize_nchw(&rgb, w, h, input, imgsz, imgsz);
+                    let (dims, out) = unsafe { ovi.infer() };
+                    let rows = dims.get(1).copied().unwrap_or(84) as usize;
+                    let cols = dims.get(2).copied().unwrap_or(2100) as usize;
+                    last_dets = decode_with(
+                        unsafe { std::slice::from_raw_parts(out, rows * cols) },
+                        rows,
+                        cols,
+                        Map::squeeze(w, h, imgsz),
+                        p.conf,
+                    );
+                }
+                dets = last_dets.clone();
             }
+            // Solo quedan las clases que el usuario eligió.
+            dets.retain(|d| clases.get(d.class).copied().unwrap_or(true));
+            frame_i += 1;
             infer_acc += t.elapsed().as_secs_f64() * 1000.0;
 
             // La ventana espera RGBA: el cuadro de ffmpeg ya viene RGB.
@@ -1729,10 +3301,83 @@ fn video(p: Params, tx: SyncSender<Msg>, cmd_rx: Receiver<Cmd>) {
                     rgba[i * 4 + 3] = 255;
                 }
             }
-            for d in &dets {
-                draw_box(&mut rgba, w, h, d.x1, d.y1, d.x2, d.y2, (0, 235, 120));
+            let tracked = tracker.update(&dets);
+            if p.track {
+                if let Some((ax, ay, bx, by)) = line_px {
+                    let ts = iso_local();
+                    for (id, dir) in tracker.crossing_tracks(ax, ay, bx, by) {
+                        let entra = (dir > 0) != flip;
+                        if entra {
+                            in_count += 1;
+                        } else {
+                            out_count += 1;
+                        }
+                        let tipo = if entra { "in" } else { "out" };
+                        if pending.len() >= 500 {
+                            pending.pop_front();
+                        }
+                        pending.push_back(format!(
+                            "{{\"event_type\":\"{tipo}\",\"track_id\":{id},\"label\":\"person\",\"confidence\":1.0,\"timestamp\":\"{ts}\"}}"
+                        ));
+                    }
+                }
+                for (id, d) in &tracked {
+                    draw_box(&mut rgba, w, h, d.x1, d.y1, d.x2, d.y2, (0, 235, 120));
+                    track::draw_label(&mut rgba, w, h, d.x1 + 2.0, d.y1 + 2.0, &id.to_string(), (0, 235, 120));
+                }
+            } else {
+                for d in &dets {
+                    draw_box(&mut rgba, w, h, d.x1, d.y1, d.x2, d.y2, (0, 235, 120));
+                }
+            }
+            if let Some((ax, ay, bx, by)) = line_px {
+                track::draw_line(&mut rgba, w, h, ax, ay, bx, by, (255, 220, 0));
+                track::draw_dot(&mut rgba, w, h, ax, ay, (255, 220, 0));
+                track::draw_dot(&mut rgba, w, h, bx, by, (255, 220, 0));
             }
             last_pixels = rgba.clone();
+
+            let ids = if p.track { tracked.len() } else { dets.len() };
+            // Un paquete cada 3 s, o antes si hay cruces nuevos (pero no más de
+            // uno cada 700 ms). Lleva el total y solo los eventos pendientes.
+            if let Some(server) = &p.server {
+                let total = in_count + out_count;
+                let hay_novedad = !pending.is_empty() || total != posted;
+                if (hay_novedad && last_post.elapsed() >= Duration::from_millis(700))
+                    || last_post.elapsed() >= Duration::from_secs(3)
+                {
+                    posted = total;
+                    last_post = Instant::now();
+                    let inside = in_count.saturating_sub(out_count);
+                    let body = report::packet_json(
+                        &p.name,
+                        &p.url,
+                        inside,
+                        in_count,
+                        out_count,
+                        &iso_local(),
+                        &pending.iter().cloned().collect::<Vec<_>>(),
+                    );
+                    pending.clear();
+                    if pkt_tx.try_send(Job::Packet { url: server.clone(), body }).is_err() {
+                        log_step("panel: la cola de envío está llena, salto un paquete");
+                    }
+                }
+            }
+            // Vista previa liviana cada 2 s. Si el envío anterior sigue en
+            // curso, se descarta este cuadro: siempre importa el más nuevo.
+            if let Some(endpoint) = &preview_endpoint {
+                if last_preview.elapsed() >= Duration::from_secs(2) {
+                    last_preview = Instant::now();
+                    if let Some(jpeg) = jpeg_preview(&rgba, w, h, 640, 60) {
+                        let _ = preview_tx.try_send(Job::Preview {
+                            url: endpoint.clone(),
+                            body: jpeg,
+                            camera: p.name.clone(),
+                        });
+                    }
+                }
+            }
 
             leidos += 1;
             bytes += rgb.len() as u64;
@@ -1757,25 +3402,60 @@ fn video(p: Params, tx: SyncSender<Msg>, cmd_rx: Receiver<Cmd>) {
                 bytes,
                 drops,
                 reconexiones,
+                in_count,
+                out_count,
+                ids,
             }) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => drops += 1,
                 Err(TrySendError::Disconnected(_)) => return,
             }
 
-            while cmd_rx.try_recv().is_ok() {
-                let msg = match save_capture(&last_pixels, w, h, &capture_dir) {
-                    Ok(path) => {
-                        log_step(&format!("panel: captura guardada en {}", path.display()));
-                        Msg::Captured(format!("Captura guardada en {}", path.display()))
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    Cmd::Line(nueva) => {
+                        // Tocar A manda A-A solo para ver el punto: no borra el conteo.
+                        let final_line = matches!(nueva, Some((ax, ay, bx, by)) if ax != bx || ay != by);
+                        line_px = nueva.map(|(ax, ay, bx, by)| {
+                            (ax * w as f32, ay * h as f32, bx * w as f32, by * h as f32)
+                        });
+                        if final_line {
+                            in_count = 0;
+                            out_count = 0;
+                            pending.clear();
+                            let _ = send(Msg::Status(
+                                "Línea A→B actualizada sin cortar la cámara.".into(),
+                            ));
+                        }
                     }
-                    Err(e) => {
-                        log_step(&format!("panel: no pude guardar la captura: {e}"));
-                        Msg::Status(format!("No pude guardar la captura: {e}"))
+                    Cmd::Classes(nuevas) => {
+                        clases = nuevas;
+                        last_dets.retain(|d| clases.get(d.class).copied().unwrap_or(true));
                     }
-                };
-                if !send(msg) {
-                    return;
+                    Cmd::Flip(nuevo) => {
+                        flip = nuevo;
+                        in_count = 0;
+                        out_count = 0;
+                        pending.clear();
+                        let _ = send(Msg::Status(
+                            "Orientación de la línea invertida. Contadores en cero.".into(),
+                        ));
+                    }
+                    Cmd::Capture => {
+                        let msg = match save_capture(&last_pixels, w, h, &capture_dir) {
+                            Ok(path) => {
+                                log_step(&format!("panel: captura guardada en {}", path.display()));
+                                Msg::Captured(format!("Captura guardada en {}", path.display()))
+                            }
+                            Err(e) => {
+                                log_step(&format!("panel: no pude guardar la captura: {e}"));
+                                Msg::Status(format!("No pude guardar la captura: {e}"))
+                            }
+                        };
+                        if !send(msg) {
+                            return;
+                        }
+                    }
                 }
             }
 
@@ -1787,6 +3467,10 @@ fn video(p: Params, tx: SyncSender<Msg>, cmd_rx: Receiver<Cmd>) {
                     std::thread::sleep(Duration::from_secs_f64(objetivo - hecho));
                 }
             }
+        }
+        if let Some(mut c) = restream_child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
         }
         drop(decoder);
         if !live {
