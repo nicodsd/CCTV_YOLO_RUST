@@ -15,9 +15,11 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{
     self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError,
 };
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cctv_spike::onvif::{self, Device};
@@ -86,6 +88,8 @@ enum Msg {
     Sources(Vec<String>),
     Uri(String, String),
     Captured(String),
+    /// Configuración recibida del dashboard por `/api/device/sync`.
+    RemoteConfig(report::RemoteConfig),
 }
 
 enum Cmd {
@@ -96,6 +100,14 @@ enum Cmd {
     Flip(bool),
     /// Qué clases de objeto se dibujan y se cuentan.
     Classes(Vec<bool>),
+    /// Cambios remotos aplicados sin cortar el stream RTSP.
+    LiveUpdate {
+        detect: bool,
+        conf: f32,
+        night: bool,
+        track: bool,
+        flip: bool,
+    },
 }
 
 /// Configuración que el panel guarda en `panel_config.txt`, al lado del programa.
@@ -132,6 +144,16 @@ struct PanelConfig {
     retention_days: u32,
     /// Tope total en MB de capturas (0 = sin tope).
     max_storage_mb: u64,
+    /// Clave opcional para la cabecera `x-api-key` del dashboard.
+    api_key: String,
+    /// Segundos de espera del micro-lote de eventos antes de enviarlo.
+    event_batch_sec: u32,
+    /// Segundos entre latidos (`heartbeat=1`) al dashboard.
+    heartbeat_sec: u32,
+    /// Segundos entre consultas de sincronización.
+    sync_poll_sec: u32,
+    /// Cuadros por segundo de la vista previa remota (default 2).
+    preview_fps: u32,
 }
 
 impl Default for PanelConfig {
@@ -161,6 +183,11 @@ impl Default for PanelConfig {
             custom_model: String::new(),
             retention_days: 7,
             max_storage_mb: 500,
+            api_key: String::new(),
+            event_batch_sec: 3,
+            heartbeat_sec: 60,
+            sync_poll_sec: 5,
+            preview_fps: 2,
         }
     }
 }
@@ -227,6 +254,11 @@ impl PanelConfig {
                 "custom_model" => c.custom_model = value.to_string(),
                 "retention_days" => c.retention_days = value.parse().unwrap_or(7).min(365),
                 "max_storage_mb" => c.max_storage_mb = value.parse().unwrap_or(500).min(50_000),
+                "api_key" => c.api_key = value.to_string(),
+                "event_batch_sec" => c.event_batch_sec = value.parse().unwrap_or(3).clamp(1, 60),
+                "heartbeat_sec" => c.heartbeat_sec = value.parse().unwrap_or(60).clamp(5, 600),
+                "sync_poll_sec" => c.sync_poll_sec = value.parse().unwrap_or(5).clamp(2, 60),
+                "preview_fps" => c.preview_fps = value.parse().unwrap_or(2).clamp(1, 10),
                 _ => {
                     if let Some(rest) = key.strip_prefix("camera") {
                         if let Some((idx, field)) = rest.split_once('_') {
@@ -322,6 +354,142 @@ fn parse_line_points(value: &str) -> Option<(f32, f32, f32, f32)> {
     }
 }
 
+/// Estado compartido entre el panel, el hilo de video y el hilo de control remoto.
+struct SyncState {
+    preview_until_ms: AtomicU64,
+    preview_fps: AtomicU64,
+    config_version: AtomicU64,
+    privacy: AtomicBool,
+    event_batch_sec: AtomicU64,
+    heartbeat_sec: AtomicU64,
+    sync_poll_sec: AtomicU64,
+    preview_w: AtomicU64,
+    preview_q: AtomicU64,
+    inside: AtomicU64,
+    server: Mutex<String>,
+    api_key: Mutex<String>,
+    camera: Mutex<String>,
+}
+
+impl SyncState {
+    fn new(cfg: &PanelConfig) -> Self {
+        let (pw, pq) = preview_profile(local_quality_str(cfg.quality));
+        Self {
+            preview_until_ms: AtomicU64::new(0),
+            preview_fps: AtomicU64::new(cfg.preview_fps.clamp(1, 10) as u64),
+            config_version: AtomicU64::new(0),
+            privacy: AtomicBool::new(false),
+            event_batch_sec: AtomicU64::new(cfg.event_batch_sec.clamp(1, 60) as u64),
+            heartbeat_sec: AtomicU64::new(cfg.heartbeat_sec.clamp(5, 600) as u64),
+            sync_poll_sec: AtomicU64::new(cfg.sync_poll_sec.clamp(2, 60) as u64),
+            preview_w: AtomicU64::new(pw),
+            preview_q: AtomicU64::new(pq),
+            inside: AtomicU64::new(0),
+            server: Mutex::new(String::new()),
+            api_key: Mutex::new(cfg.api_key.clone()),
+            camera: Mutex::new(String::new()),
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Ancho y calidad JPEG de la vista previa según la calidad elegida.
+fn preview_profile(quality: &str) -> (u64, u64) {
+    match quality {
+        "720p" | "1080p" => (640, 50),
+        _ => (480, 45),
+    }
+}
+
+fn local_quality_str(quality: usize) -> &'static str {
+    if quality == 1 {
+        "720p"
+    } else {
+        "480p"
+    }
+}
+
+fn remote_quality_index(q: &str) -> Option<usize> {
+    match q {
+        "480p" => Some(0),
+        "720p" | "1080p" => Some(1),
+        _ => None,
+    }
+}
+
+/// Hilo de control: consulta `/api/device/sync`, actualiza la vista previa y
+/// entrega configuraciones nuevas al panel.
+fn spawn_sync_thread(state: Arc<SyncState>, remote_tx: Sender<Msg>) {
+    std::thread::spawn(move || {
+        let mut last_heartbeat = Instant::now() - Duration::from_secs(3600);
+        loop {
+            let poll = state.sync_poll_sec.load(Ordering::Relaxed).clamp(2, 60);
+            std::thread::sleep(Duration::from_secs(poll));
+            let server = state.server.lock().map(|s| s.clone()).unwrap_or_default();
+            if server.trim().is_empty() {
+                last_heartbeat = Instant::now() - Duration::from_secs(3600);
+                continue;
+            }
+            let camera = state.camera.lock().map(|s| s.clone()).unwrap_or_default();
+            let ver = state.config_version.load(Ordering::Relaxed);
+            let mut url = format!(
+                "{}?camera={}&v={}",
+                report::sync_url(&server),
+                net::url_encode(&camera),
+                ver
+            );
+            let hb = state.heartbeat_sec.load(Ordering::Relaxed).max(5);
+            if last_heartbeat.elapsed() >= Duration::from_secs(hb) {
+                url.push_str(&format!(
+                    "&heartbeat=1&inside={}",
+                    state.inside.load(Ordering::Relaxed)
+                ));
+                last_heartbeat = Instant::now();
+            }
+            let key = state.api_key.lock().map(|s| s.clone()).unwrap_or_default();
+            let key_opt = if key.trim().is_empty() { None } else { Some(key.as_str()) };
+            let Ok(body) = net::get_json(&url, key_opt) else {
+                continue;
+            };
+            let Some(sync) = report::parse_sync(&body) else {
+                continue;
+            };
+            let now = now_ms();
+            if let Some(active) = sync.preview_active {
+                if active {
+                    let until = sync
+                        .preview_until_ms
+                        .filter(|u| *u > now)
+                        .unwrap_or(now + 120_000);
+                    state.preview_until_ms.store(until, Ordering::Relaxed);
+                } else {
+                    state.preview_until_ms.store(0, Ordering::Relaxed);
+                }
+            } else if let Some(until) = sync.preview_until_ms {
+                state.preview_until_ms.store(until, Ordering::Relaxed);
+            }
+            if let Some(fps) = sync.preview_fps {
+                state.preview_fps.store(fps.clamp(1, 10), Ordering::Relaxed);
+            }
+            if let Some(cfg) = sync.config {
+                let local = state.config_version.load(Ordering::Relaxed);
+                if cfg.config_version > local {
+                    state.config_version.store(cfg.config_version, Ordering::Relaxed);
+                    if remote_tx.send(Msg::RemoteConfig(cfg)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
 struct Params {
     url: String,
     name: String,
@@ -340,6 +508,7 @@ struct Params {
     restream: Option<String>,
     device: String,
     custom_model: String,
+    sync: Arc<SyncState>,
 }
 
 struct Panel {
@@ -356,10 +525,18 @@ struct Panel {
     cameras: Vec<Camera>,
     selected: usize,
     quality: usize,
+    remote_quality: String,
     detect: bool,
     sens: u32,
     night: bool,
     privacy: bool,
+    remote_rx: Receiver<Msg>,
+    sync: Arc<SyncState>,
+    event_batch_sec: u32,
+    heartbeat_sec: u32,
+    sync_poll_sec: u32,
+    preview_fps: u32,
+    remote_applying: bool,
     dirty: bool,
     busy_onvif: bool,
     devices: Vec<Device>,
@@ -390,6 +567,7 @@ struct Panel {
     batch: u32,
     transport: u8,
     server_url: Entity<TextInput>,
+    server_key: Entity<TextInput>,
     server_on: bool,
     restream_url: Entity<TextInput>,
     restream_on: bool,
@@ -443,6 +621,12 @@ impl Panel {
                 cx,
             )
         });
+        let server_key = cx.new(|cx| {
+            TextInput::with_text("Clave API opcional (x-api-key)", &cfg.api_key, cx)
+        });
+        let (remote_tx, remote_rx) = mpsc::channel::<Msg>();
+        let sync = Arc::new(SyncState::new(&cfg));
+        spawn_sync_thread(sync.clone(), remote_tx);
         let restream_url = cx.new(|cx| {
             TextInput::with_text("rtsp://192.168.0.50:8554/preview", &cfg.restream_url, cx)
         });
@@ -459,8 +643,19 @@ impl Panel {
             let _ = this.update(cx, |panel, cx| {
                 let mut changed = false;
                 loop {
-                    match panel.msg_rx.try_recv() {
-                        Ok(Msg::Frame { pixels, w, h, fps, infer_ms, objs, leidos, bytes, drops, reconexiones, in_count, out_count, ids }) => {
+                    let incoming = match panel.remote_rx.try_recv() {
+                        Ok(m) => m,
+                        Err(_) => match panel.msg_rx.try_recv() {
+                            Ok(m) => m,
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                changed = true;
+                                break;
+                            }
+                        },
+                    };
+                    match incoming {
+                        Msg::Frame { pixels, w, h, fps, infer_ms, objs, leidos, bytes, drops, reconexiones, in_count, out_count, ids } => {
                             if panel.frame.is_none() {
                                 panel.status = "En vivo".into();
                             }
@@ -496,7 +691,7 @@ impl Panel {
                             }
                             changed = true;
                         }
-                        Ok(Msg::Info { w, h, codec, src_fps }) => {
+                        Msg::Info { w, h, codec, src_fps } => {
                             panel.fw = w;
                             panel.fh = h;
                             panel.codec = codec;
@@ -504,7 +699,7 @@ impl Panel {
                             panel.connected = true;
                             changed = true;
                         }
-                        Ok(Msg::Model { label, device, imgsz: _, names, available }) => {
+                        Msg::Model { label, device, imgsz: _, names, available } => {
                             panel.model_label = label;
                             panel.active_device = device;
                             panel.available_devices = available;
@@ -538,11 +733,11 @@ impl Panel {
                             }
                             changed = true;
                         }
-                        Ok(Msg::Status(s)) => {
+                        Msg::Status(s) => {
                             panel.status = s;
                             changed = true;
                         }
-                        Ok(Msg::Error(e)) => {
+                        Msg::Error(e) => {
                             panel.error = Some(e);
                             panel.frame = None;
                             panel.connected = false;
@@ -550,7 +745,7 @@ impl Panel {
                             panel.pending_yt = None;
                             changed = true;
                         }
-                        Ok(Msg::Devices(list)) => {
+                        Msg::Devices(list) => {
                             panel.busy_onvif = false;
                             panel.status = if list.is_empty() {
                                 "No apareció ninguna cámara ONVIF. Revisá que estén en la misma red.".into()
@@ -560,7 +755,7 @@ impl Panel {
                             panel.devices = list;
                             changed = true;
                         }
-                        Ok(Msg::Sources(list)) => {
+                        Msg::Sources(list) => {
                             panel.dshow_devices = list;
                             panel.status = if panel.dshow_devices.is_empty() {
                                 "No encontré cámaras ni capturadoras de video.".into()
@@ -569,7 +764,7 @@ impl Panel {
                             };
                             changed = true;
                         }
-                        Ok(Msg::Uri(name, url)) => {
+                        Msg::Uri(name, url) => {
                             let yt = panel.pending_yt.take();
                             panel.pending_url = Some(url.clone());
                             panel.error = None;
@@ -586,15 +781,14 @@ impl Panel {
                             panel.start(cx);
                             changed = true;
                         }
-                        Ok(Msg::Captured(path)) => {
+                        Msg::Captured(path) => {
                             panel.captures += 1;
                             panel.status = path;
                             changed = true;
                         }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
+                        Msg::RemoteConfig(cfg) => {
+                            panel.apply_remote(cfg, cx);
                             changed = true;
-                            break;
                         }
                     }
                 }
@@ -640,10 +834,18 @@ impl Panel {
             cameras: cfg.cameras.clone(),
             selected: cfg.selected,
             quality: cfg.quality,
+            remote_quality: local_quality_str(cfg.quality).to_string(),
             detect: cfg.detect,
             sens: cfg.sens,
             night: cfg.night,
             privacy: false,
+            remote_rx,
+            sync,
+            event_batch_sec: cfg.event_batch_sec,
+            heartbeat_sec: cfg.heartbeat_sec,
+            sync_poll_sec: cfg.sync_poll_sec,
+            preview_fps: cfg.preview_fps,
+            remote_applying: false,
             dirty: false,
             busy_onvif: false,
             devices: Vec::new(),
@@ -651,6 +853,7 @@ impl Panel {
             user_input,
             pass_input,
             server_url,
+            server_key,
             server_on: cfg.server_on,
             restream_url,
             restream_on: cfg.restream_on,
@@ -717,6 +920,7 @@ impl Panel {
                 panel.cameras.len()
             );
         }
+        panel.push_config(cx);
         panel
     }
 
@@ -874,6 +1078,7 @@ impl Panel {
                 self.error = Some(format!("No pude guardar la configuración: {e}"));
             }
         }
+        self.push_config(cx);
         cx.notify();
     }
 
@@ -916,6 +1121,29 @@ impl Panel {
             None
         };
         let custom_model = self.custom_model_input.read(cx).text().trim().to_string();
+        let api_key = if self.server_on {
+            self.server_key.read(cx).text().trim().to_string()
+        } else {
+            String::new()
+        };
+        if let Ok(mut s) = self.sync.server.lock() {
+            *s = server.clone().unwrap_or_default();
+        }
+        if let Ok(mut s) = self.sync.api_key.lock() {
+            *s = api_key;
+        }
+        if let Ok(mut s) = self.sync.camera.lock() {
+            *s = cam.name.clone();
+        }
+        self.sync.privacy.store(self.privacy, Ordering::Relaxed);
+        self.sync.event_batch_sec.store(self.event_batch_sec.clamp(1, 60) as u64, Ordering::Relaxed);
+        self.sync.heartbeat_sec.store(self.heartbeat_sec.clamp(5, 600) as u64, Ordering::Relaxed);
+        self.sync.sync_poll_sec.store(self.sync_poll_sec.clamp(2, 60) as u64, Ordering::Relaxed);
+        self.sync.preview_fps.store(self.preview_fps.clamp(1, 10) as u64, Ordering::Relaxed);
+        let (pw, pq) = preview_profile(&self.remote_quality);
+        self.sync.preview_w.store(pw, Ordering::Relaxed);
+        self.sync.preview_q.store(pq, Ordering::Relaxed);
+        self.sync.inside.store(0, Ordering::Relaxed);
         let params = Params {
             url: cam.url.clone(),
             name: cam.name.clone(),
@@ -938,6 +1166,7 @@ impl Panel {
             restream,
             device: self.device.clone(),
             custom_model,
+            sync: self.sync.clone(),
         };
         let (tx, rx) = mpsc::sync_channel::<Msg>(4);
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
@@ -966,6 +1195,9 @@ impl Panel {
         std::thread::spawn(move || worker(params, tx, cmd_rx));
         // Lo que se abre queda guardado aunque cierren la app sin tocar Guardar.
         let _ = save_panel_config(self, cx);
+        if !self.remote_applying {
+            self.push_config(cx);
+        }
         cx.notify();
     }
 
@@ -978,6 +1210,7 @@ impl Panel {
         self.fps = 0.0;
         self.objs = 0;
         self.connected = false;
+        self.sync.privacy.store(self.privacy, Ordering::Relaxed);
         cx.notify();
     }
 
@@ -1089,12 +1322,207 @@ impl Panel {
 
     fn toggle_privacy(&mut self, cx: &mut Context<Self>) {
         self.privacy = !self.privacy;
+        self.sync.privacy.store(self.privacy, Ordering::Relaxed);
         if self.privacy {
             self.stop(cx);
             self.status = "Modo privacidad: la cámara está en pausa.".into();
+            self.push_config(cx);
         } else if !self.cameras.is_empty() {
             self.start(cx);
         }
+        cx.notify();
+    }
+
+    fn desktop_remote_config(&self, cx: &Context<Self>) -> report::RemoteConfig {
+        let _ = cx;
+        let active_camera = self
+            .cameras
+            .get(self.selected)
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        let available_cameras = self.cameras.iter().map(|c| c.name.clone()).collect();
+        let quality = if self.remote_quality.is_empty() {
+            local_quality_str(self.quality).to_string()
+        } else {
+            self.remote_quality.clone()
+        };
+        report::RemoteConfig {
+            config_version: self.sync.config_version.load(Ordering::Relaxed),
+            active_camera,
+            available_cameras,
+            quality,
+            detect: self.detect,
+            sensitivity: self.sens,
+            track: self.track,
+            night: self.night,
+            line_flip: self.line_flip,
+            infer_every: self.infer_every,
+            privacy: self.privacy,
+            event_batch_sec: self.event_batch_sec as u64,
+            heartbeat_sec: self.heartbeat_sec as u64,
+            sync_poll_sec: self.sync_poll_sec as u64,
+            preview_fps: self.preview_fps as u64,
+        }
+    }
+
+    /// Desktop → Web: manda los ajustes locales a `/api/camera/config`.
+    fn push_config(&self, cx: &Context<Self>) {
+        if self.remote_applying || !self.server_on {
+            return;
+        }
+        let server = self.server_url.read(cx).text().trim().to_string();
+        if server.is_empty() {
+            return;
+        }
+        let key = self.server_key.read(cx).text().trim().to_string();
+        if let Ok(mut s) = self.sync.server.lock() {
+            *s = server.clone();
+        }
+        if let Ok(mut s) = self.sync.api_key.lock() {
+            *s = key.clone();
+        }
+        let cfg = self.desktop_remote_config(cx);
+        let body = report::config_json(&cfg, "desktop", cfg.config_version);
+        let sync = self.sync.clone();
+        std::thread::spawn(move || {
+            let key_opt = if key.is_empty() { None } else { Some(key.as_str()) };
+            match net::post_json_response(&report::config_url(&server), &body, key_opt) {
+                Ok(resp) => {
+                    if let Some(cfg) = report::parse_remote_config(&resp) {
+                        let local = sync.config_version.load(Ordering::Relaxed);
+                        if cfg.config_version > local {
+                            sync.config_version.store(cfg.config_version, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Err(e) => log_step(&format!("panel: no pude enviar la config al dashboard: {e}")),
+            }
+        });
+    }
+
+    /// Botones "Activar cámara 2 min" y "Detener": actualizan la vista previa al instante.
+    fn set_preview(&mut self, active: bool, cx: &mut Context<Self>) {
+        if active {
+            let until = now_ms() + 120_000;
+            self.sync.preview_until_ms.store(until, Ordering::Relaxed);
+            if self.sync.preview_fps.load(Ordering::Relaxed) == 0 {
+                self.sync.preview_fps.store(self.preview_fps.clamp(1, 10) as u64, Ordering::Relaxed);
+            }
+            self.status = "Vista previa activada por 2 minutos.".into();
+        } else {
+            self.sync.preview_until_ms.store(0, Ordering::Relaxed);
+            self.status = "Vista previa detenida.".into();
+        }
+        if self.server_on {
+            let server = self.server_url.read(cx).text().trim().to_string();
+            if !server.is_empty() {
+                let key = self.server_key.read(cx).text().trim().to_string();
+                let body = report::preview_control_json(
+                    active,
+                    self.sync.config_version.load(Ordering::Relaxed),
+                );
+                std::thread::spawn(move || {
+                    let key_opt = if key.is_empty() { None } else { Some(key.as_str()) };
+                    let _ = net::post_json_response(&report::config_url(&server), &body, key_opt);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// Aplica en caliente la configuración que llegó del dashboard.
+    fn apply_remote(&mut self, cfg: report::RemoteConfig, cx: &mut Context<Self>) {
+        self.remote_applying = true;
+        let prev_cam = self
+            .cameras
+            .get(self.selected)
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        let prev_remote_quality = self.remote_quality.clone();
+        let prev_detect = self.detect;
+        let prev_conf = self.conf();
+        let prev_night = self.night;
+        let prev_track = self.track;
+        let prev_flip = self.line_flip;
+        let prev_privacy = self.privacy;
+
+        self.detect = cfg.detect;
+        self.sens = cfg.sensitivity.clamp(0, 100);
+        self.track = cfg.track;
+        self.night = cfg.night;
+        self.line_flip = cfg.line_flip;
+        self.infer_every = cfg.infer_every.clamp(1, 10);
+        self.event_batch_sec = cfg.event_batch_sec.clamp(1, 60) as u32;
+        self.heartbeat_sec = cfg.heartbeat_sec.clamp(5, 600) as u32;
+        self.sync_poll_sec = cfg.sync_poll_sec.clamp(2, 60) as u32;
+        self.preview_fps = cfg.preview_fps.clamp(1, 10) as u32;
+        self.privacy = cfg.privacy;
+
+        self.sync.config_version.store(cfg.config_version, Ordering::Relaxed);
+        self.sync.privacy.store(cfg.privacy, Ordering::Relaxed);
+        self.sync.preview_fps.store(self.preview_fps as u64, Ordering::Relaxed);
+        self.sync.event_batch_sec.store(self.event_batch_sec as u64, Ordering::Relaxed);
+        self.sync.heartbeat_sec.store(self.heartbeat_sec as u64, Ordering::Relaxed);
+        self.sync.sync_poll_sec.store(self.sync_poll_sec as u64, Ordering::Relaxed);
+        let (pw, pq) = preview_profile(&cfg.quality);
+        self.sync.preview_w.store(pw, Ordering::Relaxed);
+        self.sync.preview_q.store(pq, Ordering::Relaxed);
+
+        let quality_changed = cfg.quality != prev_remote_quality;
+        if quality_changed {
+            self.remote_quality = cfg.quality.clone();
+        }
+        if let Some(q) = remote_quality_index(&cfg.quality) {
+            self.quality = q;
+        }
+
+        // Cámara activa: buscar por nombre o URL; si es una URL nueva, agregarla.
+        let mut cam_changed = false;
+        if !cfg.active_camera.is_empty() && cfg.active_camera != prev_cam {
+            if let Some(i) = self
+                .cameras
+                .iter()
+                .position(|c| c.name == cfg.active_camera || c.url == cfg.active_camera)
+            {
+                self.selected = i;
+                cam_changed = true;
+            } else if cfg.active_camera.contains("://") {
+                let name = name_from_url(&cfg.active_camera);
+                self.cameras.push(Camera {
+                    name,
+                    url: cfg.active_camera.clone(),
+                    yt: None,
+                });
+                self.selected = self.cameras.len() - 1;
+                cam_changed = true;
+            }
+        }
+
+        let new_conf = self.conf();
+        if prev_detect != self.detect
+            || (prev_conf - new_conf).abs() > f32::EPSILON
+            || prev_night != self.night
+            || prev_track != self.track
+            || prev_flip != self.line_flip
+        {
+            self.send_line(Cmd::LiveUpdate {
+                detect: self.detect,
+                conf: new_conf,
+                night: self.night,
+                track: self.track,
+                flip: self.line_flip,
+            });
+        }
+
+        if self.privacy {
+            self.stop(cx);
+        } else if cam_changed || quality_changed || prev_privacy {
+            self.start(cx);
+        }
+
+        let _ = save_panel_config(self, cx);
+        self.status = format!("Configuración remota aplicada (v{}).", cfg.config_version);
+        self.remote_applying = false;
         cx.notify();
     }
 }
@@ -1196,6 +1624,11 @@ fn panel_config_text(p: &Panel, cx: &Context<Panel>) -> String {
     s.push_str(&format!("custom_model = {}\n", p.custom_model_input.read(cx).text().trim()));
     s.push_str(&format!("retention_days = {}\n", p.retention_days));
     s.push_str(&format!("max_storage_mb = {}\n", p.max_storage_mb));
+    s.push_str(&format!("api_key = {}\n", p.server_key.read(cx).text().trim()));
+    s.push_str(&format!("event_batch_sec = {}\n", p.event_batch_sec));
+    s.push_str(&format!("heartbeat_sec = {}\n", p.heartbeat_sec));
+    s.push_str(&format!("sync_poll_sec = {}\n", p.sync_poll_sec));
+    s.push_str(&format!("preview_fps = {}\n", p.preview_fps));
     for (i, cam) in p.cameras.iter().enumerate() {
         s.push_str(&format!("camera{i}_name = {}\n", cam.name));
         s.push_str(&format!("camera{i}_url = {}\n", cam.url));
@@ -1459,6 +1892,7 @@ fn advanced_modal(panel: &Panel, cx: &mut Context<Panel>) -> Div {
             |panel, _: &MouseDownEvent, _w, cx| {
                 panel.track = !panel.track;
                 panel.dirty = true;
+                panel.push_config(cx);
                 cx.notify();
             },
         )));
@@ -1566,16 +2000,18 @@ fn advanced_modal(panel: &Panel, cx: &mut Context<Panel>) -> Div {
                 .child(toggle("adv-server", panel.server_on, cx.listener(
                     |panel, _: &MouseDownEvent, _w, cx| {
                         panel.server_on = !panel.server_on;
+                        panel.push_config(cx);
                         cx.notify();
                     },
                 ))),
         )
         .child(input_box(panel.server_url.clone()))
+        .child(input_box(panel.server_key.clone()))
         .child(
             div()
                 .text_size(px(10.5))
                 .text_color(rgb(MUTED))
-                .child("Poné la dirección del dashboard terminada en /api/events. Manda el conteo y las entradas cada 3 s, y una vista previa cada 2 s. Acepta http y https."),
+                .child("Poné la dirección del dashboard terminada en /api/events. Manda eventos por micro-lote y una vista previa de 2 min a pedido. Acepta http y https."),
         );
 
     let restream = div()
@@ -2004,35 +2440,48 @@ fn json_escape(s: &str) -> String {
 }
 
 enum Job {
-    Packet { url: String, body: String },
+    Packet { url: String, body: String, events: Vec<String> },
     Preview { url: String, body: Vec<u8>, camera: String },
 }
 
 /// Un hilo manda los paquetes y otro manda las imágenes. El de imágenes tiene
 /// lugar para una sola: si está ocupado, el cuadro viejo se descarta.
-fn start_reporters() -> (SyncSender<Job>, SyncSender<Job>) {
+/// Si falla un paquete, sus eventos vuelven al worker para reencolarlos.
+fn start_reporters(state: Arc<SyncState>) -> (SyncSender<Job>, SyncSender<Job>, Receiver<Vec<String>>) {
     let (pkt_tx, pkt_rx) = mpsc::sync_channel::<Job>(8);
     let (img_tx, img_rx) = mpsc::sync_channel::<Job>(1);
+    let (retry_tx, retry_rx) = mpsc::channel::<Vec<String>>();
+    let st_pkt = state.clone();
     std::thread::spawn(move || {
-        while let Ok(Job::Packet { url, body }) = pkt_rx.recv() {
-            match net::post(&url, "application/json", body.as_bytes()) {
+        while let Ok(Job::Packet { url, body, events }) = pkt_rx.recv() {
+            let key = st_pkt.api_key.lock().map(|s| s.clone()).unwrap_or_default();
+            let key_opt = if key.trim().is_empty() { None } else { Some(key.as_str()) };
+            match net::post_with_key(&url, "application/json", body.as_bytes(), key_opt) {
                 Ok(code) if (200..300).contains(&code) => {}
-                Ok(code) => log_step(&format!("panel: el dashboard respondió {code}")),
-                Err(e) => log_step(&format!("panel: no pude enviar el conteo: {e}")),
+                Ok(code) => {
+                    log_step(&format!("panel: el dashboard respondió {code}"));
+                    let _ = retry_tx.send(events);
+                }
+                Err(e) => {
+                    log_step(&format!("panel: no pude enviar el conteo: {e}"));
+                    let _ = retry_tx.send(events);
+                }
             }
         }
     });
     std::thread::spawn(move || {
         while let Ok(Job::Preview { url, body, camera }) = img_rx.recv() {
             let full = format!("{url}?camera={}", net::url_encode(&camera));
-            match net::post(&full, "image/jpeg", &body) {
+            let key = state.api_key.lock().map(|s| s.clone()).unwrap_or_default();
+            let key_opt = if key.trim().is_empty() { None } else { Some(key.as_str()) };
+            match net::post_with_key(&full, "image/jpeg", &body, key_opt) {
                 Ok(code) if (200..300).contains(&code) => {}
                 Ok(code) => log_step(&format!("panel: la vista previa respondió {code}")),
                 Err(e) => log_step(&format!("panel: no pude enviar la vista previa: {e}")),
             }
         }
     });
-    (pkt_tx, img_tx)
+    (pkt_tx, img_tx, retry_rx)
 }
 
 fn iso_local() -> String {
@@ -2243,6 +2692,7 @@ impl Render for Panel {
                         cx.listener(move |panel, _: &MouseDownEvent, _w, cx| {
                             panel.sens = (i + 1) * 10;
                             panel.dirty = true;
+                            panel.push_config(cx);
                             cx.notify();
                         }),
                     ),
@@ -2348,7 +2798,12 @@ impl Render for Panel {
                                     MouseButton::Left,
                                     cx.listener(|panel, _: &MouseDownEvent, _w, cx| {
                                         panel.quality = 1 - panel.quality;
+                                        panel.remote_quality = local_quality_str(panel.quality).to_string();
+                                        let (pw, pq) = preview_profile(&panel.remote_quality);
+                                        panel.sync.preview_w.store(pw, Ordering::Relaxed);
+                                        panel.sync.preview_q.store(pq, Ordering::Relaxed);
                                         panel.dirty = true;
+                                        panel.push_config(cx);
                                         cx.notify();
                                     }),
                                 )
@@ -2375,6 +2830,7 @@ impl Render for Panel {
                         .child(toggle("detect", self.detect, cx.listener(|panel, _: &MouseDownEvent, _w, cx| {
                             panel.detect = !panel.detect;
                             panel.dirty = true;
+                            panel.push_config(cx);
                             cx.notify();
                         }))),
                     )
@@ -2428,6 +2884,7 @@ impl Render for Panel {
                         .child(toggle("night", self.night, cx.listener(|panel, _: &MouseDownEvent, _w, cx| {
                             panel.night = !panel.night;
                             panel.dirty = true;
+                            panel.push_config(cx);
                             cx.notify();
                         }))),
                     )
@@ -2512,6 +2969,42 @@ impl Render for Panel {
                             panel.toggle_privacy(cx)
                         }))),
                     )
+                    .when(self.server_on, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(MUTED))
+                                        .child("Vista previa remota (2 min)"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap_2()
+                                        .child(div().flex_1().child(button(
+                                            "preview-on",
+                                            "Activar cámara 2 min",
+                                            false,
+                                            cx.listener(|panel, _: &MouseDownEvent, _w, cx| {
+                                                panel.set_preview(true, cx)
+                                            }),
+                                        )))
+                                        .child(div().flex_1().child(button(
+                                            "preview-off",
+                                            "Detener",
+                                            false,
+                                            cx.listener(|panel, _: &MouseDownEvent, _w, cx| {
+                                                panel.set_preview(false, cx)
+                                            }),
+                                        ))),
+                                ),
+                        )
+                    })
                     .child(
                         div().mt_3().child(button("save", "Guardar cambios", true, cx.listener(
                             |panel, _: &MouseDownEvent, _w, cx| {
@@ -2892,6 +3385,7 @@ impl Render for Panel {
                                             panel.out_count = 0;
                                             panel.dirty = true;
                                             panel.send_line(Cmd::Flip(panel.line_flip));
+                                            panel.push_config(cx);
                                             panel.status = if panel.line_flip {
                                                 "Ahora cruzar hacia B cuenta como salida. Guardá si querés conservarlo."
                                                     .into()
@@ -3305,7 +3799,7 @@ fn esperar(cmd_rx: &Receiver<Cmd>, secs: u64) -> bool {
             return true;
         }
         match cmd_rx.recv_timeout(rest) {
-            Ok(Cmd::Capture) | Ok(Cmd::Line(_)) | Ok(Cmd::Flip(_)) | Ok(Cmd::Classes(_)) => continue,
+            Ok(Cmd::Capture) | Ok(Cmd::Line(_)) | Ok(Cmd::Flip(_)) | Ok(Cmd::Classes(_)) | Ok(Cmd::LiveUpdate { .. }) => continue,
             Err(RecvTimeoutError::Timeout) => return true,
             Err(RecvTimeoutError::Disconnected) => return false,
         }
@@ -3434,15 +3928,19 @@ fn video(p: Params, tx: SyncSender<Msg>, cmd_rx: Receiver<Cmd>) {
     let track_clock = Instant::now();
     let mut line_norm = p.line;
     let mut flip = p.line_flip;
+    let mut detect_on = p.detect;
+    let mut conf = p.conf;
+    let mut night_on = p.night;
+    let mut track_on = p.track;
     let mut clases = p.classes.clone();
     let mut in_count = 0u32;
     let mut out_count = 0u32;
-    let mut posted = 0u32;
-    let mut last_post = Instant::now();
     let mut last_preview = Instant::now() - Duration::from_secs(30);
-    // Eventos que todavía no se enviaron al dashboard. Se vacían en cada paquete.
+    // Eventos que todavía no se enviaron al dashboard. Se vacían en el micro-lote.
     let mut pending: VecDeque<String> = VecDeque::new();
-    let (pkt_tx, preview_tx) = start_reporters();
+    let mut batch_started: Option<Instant> = None;
+    let state = p.sync.clone();
+    let (pkt_tx, preview_tx, retry_rx) = start_reporters(state.clone());
     let preview_endpoint = p.server.as_deref().map(report::preview_url);
     loop {
         let mut abierto = None;
@@ -3536,7 +4034,7 @@ fn video(p: Params, tx: SyncSender<Msg>, cmd_rx: Receiver<Cmd>) {
 
         while let Ok(rgb) = decoder.rx.recv() {
             let t = Instant::now();
-            if p.detect {
+            if detect_on {
                 if frame_i % cada == 0 {
                     resize_nchw(&rgb, w, h, input, imgsz, imgsz);
                     let (dims, out) = ovi.infer();
@@ -3545,13 +4043,13 @@ fn video(p: Params, tx: SyncSender<Msg>, cmd_rx: Receiver<Cmd>) {
                             unsafe { std::slice::from_raw_parts(out, kind.len()) },
                             kind,
                             Map::squeeze(w, h, imgsz),
-                            p.conf,
+                            conf,
                         ),
                         None => Vec::new(),
                     };
                     // Solo quedan las clases que el usuario eligió.
                     last_dets.retain(|d| clases.get(d.class).copied().unwrap_or(true));
-                    if p.track {
+                    if track_on {
                         let (tracked, cruces) =
                             tracker.update_count(&last_dets, track_clock.elapsed().as_secs_f64());
                         last_tracked = tracked;
@@ -3584,7 +4082,7 @@ fn video(p: Params, tx: SyncSender<Msg>, cmd_rx: Receiver<Cmd>) {
 
             // La ventana espera RGBA: el cuadro de ffmpeg ya viene RGB.
             let mut rgba = vec![0u8; w * h * 4];
-            if p.night {
+            if night_on {
                 for (i, px) in rgb.chunks_exact(3).enumerate() {
                     let y = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32) * 1.35;
                     let y = y.min(255.0) as u8;
@@ -3601,7 +4099,7 @@ fn video(p: Params, tx: SyncSender<Msg>, cmd_rx: Receiver<Cmd>) {
                     rgba[i * 4 + 3] = 255;
                 }
             }
-            if p.track {
+            if track_on {
                 for (id, d) in &last_tracked {
                     draw_box(&mut rgba, w, h, d.x1, d.y1, d.x2, d.y2, (0, 235, 120));
                     track::draw_label(&mut rgba, w, h, d.x1 + 2.0, d.y1 + 2.0, &id.to_string(), (0, 235, 120));
@@ -3618,44 +4116,87 @@ fn video(p: Params, tx: SyncSender<Msg>, cmd_rx: Receiver<Cmd>) {
             }
             last_pixels = rgba.clone();
 
-            let ids = if p.track { last_tracked.len() } else { last_dets.len() };
-            // Un paquete cada 3 s, o antes si hay cruces nuevos (pero no más de
-            // uno cada 700 ms). Lleva el total y solo los eventos pendientes.
-            if let Some(server) = &p.server {
-                let total = in_count + out_count;
-                let hay_novedad = !pending.is_empty() || total != posted;
-                if (hay_novedad && last_post.elapsed() >= Duration::from_millis(700))
-                    || last_post.elapsed() >= Duration::from_secs(3)
-                {
-                    posted = total;
-                    last_post = Instant::now();
-                    let inside = in_count.saturating_sub(out_count);
-                    let body = report::packet_json(
-                        &p.name,
-                        &p.url,
-                        inside,
-                        in_count,
-                        out_count,
-                        &iso_local(),
-                        &pending.iter().cloned().collect::<Vec<_>>(),
-                    );
-                    pending.clear();
-                    if pkt_tx.try_send(Job::Packet { url: server.clone(), body }).is_err() {
-                        log_step("panel: la cola de envío está llena, salto un paquete");
+            // Reencolar eventos cuyo POST falló, al frente para conservar el orden.
+            while let Ok(evs) = retry_rx.try_recv() {
+                for ev in evs.into_iter().rev() {
+                    if pending.len() >= 500 {
+                        pending.pop_back();
                     }
+                    pending.push_front(ev);
+                }
+                batch_started = None;
+            }
+            let ids = if track_on { last_tracked.len() } else { last_dets.len() };
+            // Envío por eventos: al aparecer un evento arranca el micro-lote
+            // (event_batch_sec) o se manda de inmediato con 25 o más pendientes.
+            if let Some(server) = &p.server {
+                if !pending.is_empty() {
+                    if batch_started.is_none() {
+                        batch_started = Some(Instant::now());
+                    }
+                    let batch_sec = state.event_batch_sec.load(Ordering::Relaxed).max(1);
+                    let vencido = batch_started
+                        .map(|t| t.elapsed() >= Duration::from_secs(batch_sec))
+                        .unwrap_or(false);
+                    if pending.len() >= 25 || vencido {
+                        let events: Vec<String> = pending.drain(..).collect();
+                        let inside = in_count.saturating_sub(out_count);
+                        state.inside.store(inside as u64, Ordering::Relaxed);
+                        let ver = state.config_version.load(Ordering::Relaxed);
+                        let body = report::packet_json(
+                            &p.name,
+                            inside,
+                            in_count,
+                            out_count,
+                            &iso_local(),
+                            &events,
+                            ver,
+                        );
+                        batch_started = None;
+                        match pkt_tx.try_send(Job::Packet {
+                            url: server.clone(),
+                            body,
+                            events: events.clone(),
+                        }) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(job)) => {
+                                if let Job::Packet { events: back, .. } = job {
+                                    for ev in back.into_iter().rev() {
+                                        if pending.len() >= 500 {
+                                            pending.pop_back();
+                                        }
+                                        pending.push_front(ev);
+                                    }
+                                }
+                                log_step("panel: la cola de envío está llena, reencolo los eventos");
+                            }
+                            Err(TrySendError::Disconnected(_)) => {}
+                        }
+                    }
+                } else {
+                    batch_started = None;
                 }
             }
-            // Vista previa liviana cada 2 s. Si el envío anterior sigue en
-            // curso, se descarta este cuadro: siempre importa el más nuevo.
+            // Vista previa liviana solo mientras dura la ventana de 2 min,
+            // sin privacidad y respetando preview_fps (cola de capacidad 1).
             if let Some(endpoint) = &preview_endpoint {
-                if last_preview.elapsed() >= Duration::from_secs(2) {
-                    last_preview = Instant::now();
-                    if let Some(jpeg) = jpeg_preview(&rgba, w, h, 640, 60) {
-                        let _ = preview_tx.try_send(Job::Preview {
-                            url: endpoint.clone(),
-                            body: jpeg,
-                            camera: p.name.clone(),
-                        });
+                let now = now_ms();
+                if now < state.preview_until_ms.load(Ordering::Relaxed)
+                    && !state.privacy.load(Ordering::Relaxed)
+                {
+                    let fps = state.preview_fps.load(Ordering::Relaxed).clamp(1, 10);
+                    let intervalo = Duration::from_millis(1000 / fps);
+                    if last_preview.elapsed() >= intervalo {
+                        last_preview = Instant::now();
+                        let max_w = state.preview_w.load(Ordering::Relaxed) as u32;
+                        let q = state.preview_q.load(Ordering::Relaxed) as u8;
+                        if let Some(jpeg) = jpeg_preview(&rgba, w, h, max_w, q) {
+                            let _ = preview_tx.try_send(Job::Preview {
+                                url: endpoint.clone(),
+                                body: jpeg,
+                                camera: p.name.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -3726,6 +4267,25 @@ fn video(p: Params, tx: SyncSender<Msg>, cmd_rx: Receiver<Cmd>) {
                         pending.clear();
                         let _ = send(Msg::Status(
                             "Orientación de la línea invertida. Contadores en cero.".into(),
+                        ));
+                    }
+                    Cmd::LiveUpdate {
+                        detect: d,
+                        conf: c,
+                        night: n,
+                        track: t,
+                        flip: f,
+                    } => {
+                        detect_on = d;
+                        conf = c;
+                        night_on = n;
+                        track_on = t;
+                        flip = f;
+                        if !track_on {
+                            last_tracked.clear();
+                        }
+                        let _ = send(Msg::Status(
+                            "Ajustes remotos aplicados sin cortar la cámara.".into(),
                         ));
                     }
                     Cmd::Capture => {
